@@ -1,15 +1,7 @@
 """
 Project Tartarus — Complete FastAPI + WebSockets Backend (backend/main.py)
-Refactored for strict non-blocking asynchronous LLM execution in the FastAPI event loop:
-1. Securely loads GEMINI_API_KEY from .env using python-dotenv.
-2. Pre-initializes `gemini-1.5-flash` with `generation_config={"response_mime_type": "application/json"}`.
-3. When `zeus_task` arrives on `/ws`:
-   - Immediately broadcasts Zeus's `'orchestrating'` state to the React frontend.
-   - Schedules the Gemini LLM call as a non-blocking background `asyncio.Task` (`asyncio.create_task`)
-     so the WebSocket `receive_text()` loop never blocks other incoming events (such as `agent_move`).
-   - Uses `await ZEUS_MODEL.generate_content_async(...)` (with `await asyncio.to_thread(...)` fallback)
-     and dispatches `agent_spawn` events concurrently via `asyncio.gather` the exact millisecond
-     the JSON array resolves.
+Refactored for strict non-blocking asynchronous LLM execution, `task_output` terminal streaming,
+and `arena_reset` cleanup.
 """
 
 import os
@@ -22,7 +14,7 @@ import asyncio
 import multiprocessing
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, List, Any, Optional, Set
+from typing import Dict, List, Any, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 import google.generativeai as genai
@@ -47,11 +39,16 @@ def load_environment() -> Optional[str]:
 GEMINI_API_KEY = load_environment()
 
 ZEUS_SYSTEM_INSTRUCTION = (
-    "You are Zeus. Analyze the task and return a strict JSON array of required agents "
-    "based on these roles: hephaestus (database/backend), helios (frontend), "
-    "hades (systems/security), poseidon (API/network), athena (conversational/chat). "
+    "You are Zeus. Analyze the task and return a strict JSON object with keys "
+    "\"agents\" and \"output\". "
+    "\"agents\" must be a JSON array of required agents based on these roles: "
+    "hephaestus (database/backend), helios (frontend), hades (systems/security), "
+    "poseidon (API/network), athena (conversational/chat). "
     "If the user's prompt is conversational, general knowledge, a greeting, or non-technical "
-    "(not related to databases, frontends, or networking), you must output [\"athena\"] in your strict JSON array."
+    "(not related to databases, frontends, or networking), you must output [\"athena\"] in \"agents\" "
+    "and provide Athena's direct conversational response in \"output\". "
+    "If the prompt is technical, select the matching technical agents in \"agents\" and provide a concise "
+    "technical execution status update in \"output\"."
 )
 
 GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
@@ -102,7 +99,7 @@ PANTHEON_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "id": "agent-poseidon",
         "name": "Poseidon",
         "role": "API & Network",
-        "state": "moving",
+        "state": "coding",
         "color": "#38BDF8",
     },
     "athena": {
@@ -117,7 +114,7 @@ PANTHEON_TEMPLATES: Dict[str, Dict[str, Any]] = {
 VALID_SPECIALIST_KEYS = {"hephaestus", "helios", "hades", "poseidon", "athena"}
 
 
-def clamp_to_circular_arena(x: float, y: float) -> tuple[int, int]:
+def clamp_to_circular_arena(x: float, y: float) -> Tuple[int, int]:
     dist = math.hypot(x, y)
     if dist > MAX_AGENT_RADIUS and dist > 0:
         scale = MAX_AGENT_RADIUS / dist
@@ -125,30 +122,44 @@ def clamp_to_circular_arena(x: float, y: float) -> tuple[int, int]:
     return round(x), round(y)
 
 
-def random_arena_coordinates(min_r: int = 55, max_r: int = 210) -> tuple[int, int]:
+def random_arena_coordinates(min_r: int = 55, max_r: int = 210) -> Tuple[int, int]:
     angle = random.uniform(0, 2 * math.pi)
     radius = random.uniform(min_r, min(max_r, MAX_AGENT_RADIUS))
     return round(math.cos(angle) * radius), round(math.sin(angle) * radius)
 
 
-def parse_llm_json_agent_array(raw_text: str) -> List[str]:
+def parse_llm_json_response(raw_text: str, prompt: str) -> Tuple[List[str], str]:
     cleaned = raw_text.strip()
-    if not cleaned.startswith("["):
-        bracket_match = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
-        if bracket_match:
-            cleaned = bracket_match.group(0)
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
 
     parsed = json.loads(cleaned)
-    if not isinstance(parsed, list):
-        raise ValueError("LLM response is not a JSON array.")
+    raw_agents: List[Any] = []
+    output_text = ""
+
+    if isinstance(parsed, dict):
+        raw_agents = parsed.get("agents") if isinstance(parsed.get("agents"), list) else []
+        output_text = str(parsed.get("output") or parsed.get("response") or "").strip()
+    elif isinstance(parsed, list):
+        raw_agents = parsed
 
     selected_keys: List[str] = []
-    for item in parsed:
+    for item in raw_agents:
         key = str(item).strip().lower().replace("agent-", "")
         if key in VALID_SPECIALIST_KEYS and key not in selected_keys:
             selected_keys.append(key)
 
-    return selected_keys
+    if not selected_keys:
+        selected_keys = ["athena"]
+
+    if not output_text:
+        if "athena" in selected_keys:
+            output_text = f"Athena: I have processed your inquiry regarding '{prompt}'."
+        else:
+            names = ", ".join(PANTHEON_TEMPLATES[k]["name"] for k in selected_keys)
+            output_text = f"Dispatched {names} to execute: {prompt}"
+
+    return selected_keys, output_text
 
 
 def _sync_generate_json(task_prompt: str) -> str:
@@ -159,7 +170,7 @@ def _sync_generate_json(task_prompt: str) -> str:
     return response.text
 
 
-async def analyze_task_with_gemini_async(task_prompt: str) -> List[str]:
+async def analyze_task_with_gemini_async(task_prompt: str) -> Tuple[List[str], str]:
     api_key = os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY
     if not api_key:
         raise RuntimeError(
@@ -175,13 +186,12 @@ async def analyze_task_with_gemini_async(task_prompt: str) -> List[str]:
     except Exception:
         raw_text = await asyncio.to_thread(_sync_generate_json, task_prompt)
 
-    selected_agents = parse_llm_json_agent_array(raw_text)
-    return selected_agents or ["athena"]
+    return parse_llm_json_response(raw_text, task_prompt)
 
 
 app = FastAPI(
     title="Project Tartarus — Zeus Gemini Orchestrator WebSocket Server",
-    version="1.3.0",
+    version="1.4.0",
 )
 
 app.add_middleware(
@@ -253,7 +263,9 @@ class ConnectionManager:
 
     async def _resolve_llm_and_dispatch_spawns(self, clean_prompt: str) -> None:
         try:
-            selected_role_keys = await analyze_task_with_gemini_async(clean_prompt)
+            selected_role_keys, output_text = await analyze_task_with_gemini_async(
+                clean_prompt
+            )
         except Exception as exc:
             print(f"[Zeus Gemini Orchestrator Warning] {exc}")
             lower_prompt = clean_prompt.lower()
@@ -268,9 +280,13 @@ class ConnectionManager:
                 selected_role_keys.append("poseidon")
             if not selected_role_keys:
                 selected_role_keys = ["athena"]
+                output_text = f"Athena: Greetings! Regarding '{clean_prompt}', I am here to assist."
+            else:
+                names = ", ".join(PANTHEON_TEMPLATES[k]["name"] for k in selected_role_keys)
+                output_text = f"Dispatched {names} to execute: {clean_prompt}"
 
-        spawn_timestamp = datetime.now(timezone.utc).isoformat()
-        spawn_broadcasts = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        outbound_tasks = []
 
         for role_key in selected_role_keys:
             spec = PANTHEON_TEMPLATES.get(role_key)
@@ -291,18 +307,34 @@ class ConnectionManager:
             }
             self.agents[agent_id] = spawned_specialist
 
-            spawn_broadcasts.append(
+            outbound_tasks.append(
                 self.broadcast(
                     {
                         "type": "agent_spawn",
                         "agent": spawned_specialist,
-                        "timestamp": spawn_timestamp,
+                        "timestamp": now_iso,
                     }
                 )
             )
 
-        if spawn_broadcasts:
-            await asyncio.gather(*spawn_broadcasts)
+        primary_key = selected_role_keys[0] if selected_role_keys else "athena"
+        primary_spec = PANTHEON_TEMPLATES.get(primary_key, PANTHEON_TEMPLATES["athena"])
+
+        outbound_tasks.append(
+            self.broadcast(
+                {
+                    "type": "task_output",
+                    "agentId": primary_spec["id"],
+                    "agentName": primary_spec["name"],
+                    "role": primary_spec["role"],
+                    "color": primary_spec["color"],
+                    "output": output_text,
+                    "timestamp": now_iso,
+                }
+            )
+        )
+
+        await asyncio.gather(*outbound_tasks)
 
     async def process_event(self, payload: Dict[str, Any]) -> None:
         event_type = payload.get("type")

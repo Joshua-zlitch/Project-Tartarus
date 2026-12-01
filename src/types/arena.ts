@@ -1,4 +1,4 @@
-export type AgentState = 'idle' | 'coding' | 'reviewing' | 'moving' | 'orchestrating';
+export type AgentState = 'idle' | 'coding' | 'reviewing' | 'moving' | 'orchestrating' | 'docks';
 
 export interface ArenaAgent {
   id: string;
@@ -17,15 +17,31 @@ export type ArenaEventType =
   | 'agent_spawn'
   | 'agent_move'
   | 'agent_state'
+  | 'task_output'
   | 'arena_reset';
 
 export interface ArenaWebSocketEvent {
   id?: string;
   type: ArenaEventType;
   prompt?: string;
+  output?: string;
+  agentId?: string;
+  agentName?: string;
+  role?: string;
+  color?: string;
   agent?: ArenaAgent;
   agents?: ArenaAgent[];
   spawnedAgents?: string[];
   timestamp: string;
   source?: 'websocket' | 'injector' | 'arena_click';
+}
+
+export interface TerminalLogEntry {
+  id: string;
+  agentId: string;
+  agentName: string;
+  role: string;
+  color: string;
+  text: string;
+  timestamp: string;
 }

@@ -4,7 +4,7 @@ import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 
 const ZEUS_SYSTEM_INSTRUCTION =
-  'You are Zeus. Analyze the task and return a strict JSON array of required agents based on these roles: hephaestus (database/backend), helios (frontend), hades (systems/security), poseidon (API/network), athena (conversational/chat). If the user\'s prompt is conversational, general knowledge, a greeting, or non-technical (not related to databases, frontends, or networking), you must output ["athena"] in your strict JSON array.';
+  'You are Zeus, orchestrator of the Pantheon AI workspace. Analyze the user prompt and return a strict JSON object with two keys: "agents" (an array of required agent role keys chosen from: hephaestus [database/backend], helios [frontend], hades [systems/security], poseidon [API/network], athena [conversational/chat]) and "output" (a string). If the user prompt is conversational, general knowledge, a greeting, or non-technical, you MUST set "agents" to ["athena"] and set "output" to Athena\'s helpful, direct conversational response to the user. If the prompt is technical, select the matching technical agents and set "output" to a concise technical execution status update.';
 
 const VALID_ROLES = new Set([
   'hephaestus',
@@ -35,7 +35,7 @@ async function startServer() {
 
   app.use(express.json());
 
-  // Ultra-fast server-side Gemini endpoint using gemini-3.1-flash-lite (minimal thinking overhead)
+  // Ultra-fast server-side Gemini endpoint using gemini-3.1-flash-lite
   app.post('/api/zeus-orchestrate', async (req, res) => {
     const prompt = String(req.body?.prompt || '').trim();
     if (!prompt) {
@@ -53,32 +53,57 @@ async function startServer() {
           systemInstruction: ZEUS_SYSTEM_INSTRUCTION,
           responseMimeType: 'application/json',
           responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.STRING,
+            type: Type.OBJECT,
+            properties: {
+              agents: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.STRING,
+                },
+                description:
+                  'Array of required Pantheon agent keys: hephaestus, helios, hades, poseidon, or athena.',
+              },
+              output: {
+                type: Type.STRING,
+                description:
+                  'Athena conversational response or technical status update for the output terminal.',
+              },
             },
+            required: ['agents', 'output'],
           },
         },
       });
 
-      const rawText = (response.text || '[]').trim();
+      const rawText = (response.text || '{}').trim();
       const parsed = JSON.parse(rawText);
+      const rawAgents = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.agents)
+        ? parsed.agents
+        : [];
       const agents: string[] = [];
 
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          const normalized = String(item)
-            .trim()
-            .toLowerCase()
-            .replace(/^agent-/, '');
-          if (VALID_ROLES.has(normalized) && !agents.includes(normalized)) {
-            agents.push(normalized);
-          }
+      for (const item of rawAgents) {
+        const normalized = String(item)
+          .trim()
+          .toLowerCase()
+          .replace(/^agent-/, '');
+        if (VALID_ROLES.has(normalized) && !agents.includes(normalized)) {
+          agents.push(normalized);
         }
       }
 
+      const finalAgents = agents.length > 0 ? agents : ['athena'];
+      const outputText =
+        typeof parsed?.output === 'string' && parsed.output.trim()
+          ? parsed.output.trim()
+          : finalAgents.includes('athena')
+          ? `Athena: Ready to help with "${prompt}".`
+          : `Zeus dispatched ${finalAgents.join(', ')} for "${prompt}".`;
+
       res.json({
-        agents: agents.length > 0 ? agents : ['athena'],
+        agents: finalAgents,
+        output: outputText,
       });
     } catch (error) {
       console.error('[Zeus Orchestrator API Error]:', error);
