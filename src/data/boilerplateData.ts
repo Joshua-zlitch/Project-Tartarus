@@ -1694,7 +1694,7 @@ if __name__ == "__main__":
   "identifier": "com.tartarus.workspace",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://localhost:3000",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },

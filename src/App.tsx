@@ -41,6 +41,8 @@ import {
   isDockSoundMuted,
   setDockSoundMuted,
   playDockSnapSound,
+  playTaskSuccessSound,
+  playToolTransitionSound,
   playUndockSound,
 } from './utils/soundEffects';
 import {
@@ -49,6 +51,7 @@ import {
   loadCachedHermesMailContext,
   syncHermesReadMails,
 } from './utils/hermesMailService';
+import { resolveApiUrl } from './utils/apiBaseUrl';
 
 const DEFAULT_FASTAPI_WS_URL = 'ws://127.0.0.1:8000/ws';
 const TYPEWRITER_INTERVAL_MS = 15;
@@ -372,7 +375,7 @@ export default function App() {
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerSection, setDrawerSection] = useState<
-    'commands' | 'code' | 'architecture'
+    'commands' | 'code' | 'architecture' | 'atlas'
   >('commands');
 
   // Hermes (7th Pantheon God — Messenger & Context Intel) IMAP credential & Read-Mail (SEEN) context state
@@ -523,6 +526,7 @@ export default function App() {
           pendingTerminalTimersRef.current.delete(timerId);
           setTerminalLogs((prev) => [...prev, entry]);
           setTerminalCollapsed(false);
+          playTaskSuccessSound();
         }, 520);
         pendingTerminalTimersRef.current.add(timerId);
         return;
@@ -612,6 +616,7 @@ export default function App() {
 
   const handleSaveAndFetchHermesCredentials = useCallback(
     async (creds: HermesIMAPCredentials) => {
+      playToolTransitionSound('dispatch');
       const saved = saveHermesCredentials(creds);
       setHermesCredentials(saved);
       hermesCredentialsRef.current = saved;
@@ -622,6 +627,7 @@ export default function App() {
   );
 
   const handleSkipHermesModal = useCallback(async () => {
+    playToolTransitionSound('close');
     setHermesModalOpen(false);
     // If Hermes is active on the arena and no context has been extracted yet, run a clean demo fallback sync
     if (!hermesMailContext) {
@@ -761,6 +767,7 @@ export default function App() {
 
   // 2. Clear Arena button handler: emits arena_reset to despawn all agents and clear terminal log
   const handleClearArena = useCallback(() => {
+    playToolTransitionSound('close');
     routeServerEventToPhaser({
       type: 'arena_reset',
       agents: [],
@@ -783,6 +790,7 @@ export default function App() {
       const cleanPrompt = prompt.trim();
       if (!cleanPrompt) return;
 
+      playToolTransitionSound('dispatch');
       const zeusTemplate = PANTHEON_ROSTER[0];
       const existingZeus = agents.find((a) => a.id === 'agent-zeus');
 
@@ -823,7 +831,7 @@ export default function App() {
       let llmOutputText = '';
 
       try {
-        const res = await fetch('/api/zeus-orchestrate', {
+        const res = await fetch(resolveApiUrl('/api/zeus-orchestrate'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -950,11 +958,78 @@ export default function App() {
   );
 
   const openDrawerWithSection = (
-    section: 'commands' | 'code' | 'architecture'
+    section: 'commands' | 'code' | 'architecture' | 'atlas'
   ) => {
+    playToolTransitionSound(drawerOpen ? 'switch' : 'open');
     setDrawerSection(section);
     setDrawerOpen(true);
   };
+
+  // Dispatches an accepted Chain of Balance assignment through Zeus onto the arena without touching ws://127.0.0.1:8000/ws protocol
+  const handleChainOfBalanceArenaDispatch = useCallback(
+    (objective: string, assignedAgentNames: string[], summary: string) => {
+      const zeusTemplate = PANTHEON_ROSTER[0];
+      const existingZeus = agents.find((a) => a.id === 'agent-zeus');
+      const nowIso = new Date().toISOString();
+
+      routeServerEventToPhaser({
+        type: existingZeus ? 'agent_state' : 'agent_spawn',
+        agent: {
+          id: zeusTemplate.id,
+          name: zeusTemplate.name,
+          role: zeusTemplate.role,
+          state: 'orchestrating',
+          x: existingZeus ? existingZeus.x : 0,
+          y: existingZeus ? existingZeus.y : 0,
+          color: zeusTemplate.color,
+          task: `[Chain of Balance] Orchestrating: ${objective}`,
+        },
+        timestamp: nowIso,
+        source: 'injector',
+      });
+
+      const resolvedSpecialists = resolveAgentsFromRoleNames(
+        assignedAgentNames.filter((n) => n.toLowerCase() !== 'zeus')
+      );
+
+      resolvedSpecialists.forEach((spec) => {
+        const coords = generateRandomArenaCoords();
+        routeServerEventToPhaser({
+          type: 'agent_spawn',
+          agent: {
+            id: spec.id,
+            name: spec.name,
+            role: spec.role,
+            state:
+              spec.id === 'agent-athena' ||
+              spec.id === 'agent-hades' ||
+              spec.id === 'agent-hermes'
+                ? 'reviewing'
+                : 'coding',
+            x: coords.x,
+            y: coords.y,
+            color: spec.color,
+            task: `[ATLAS CoB] ${objective}`,
+          },
+          timestamp: nowIso,
+          source: 'injector',
+        });
+      });
+
+      const primarySpec = resolvedSpecialists[0] || zeusTemplate;
+      routeServerEventToPhaser({
+        type: 'task_output',
+        agentId: primarySpec.id,
+        agentName: primarySpec.name,
+        role: primarySpec.role,
+        color: primarySpec.color,
+        output: summary,
+        timestamp: nowIso,
+        source: 'injector',
+      });
+    },
+    [agents, routeServerEventToPhaser]
+  );
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0B0F17] text-slate-100 flex flex-col">
@@ -1014,10 +1089,34 @@ export default function App() {
           >
             PyInstaller Spec
           </button>
+          <button
+            data-testid="nav-atlas-connector-btn"
+            onClick={() => openDrawerWithSection('atlas')}
+            className={`hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              drawerOpen && drawerSection === 'atlas'
+                ? 'text-amber-400 underline underline-offset-8 decoration-amber-500 font-semibold'
+                : ''
+            }`}
+          >
+            ATLAS Connector
+          </button>
         </nav>
 
         {/* Primary Action Button */}
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            data-testid="header-atlas-connector-btn"
+            onClick={() => {
+              if (drawerOpen && drawerSection === 'atlas') {
+                setDrawerOpen(false);
+              } else {
+                openDrawerWithSection('atlas');
+              }
+            }}
+            className="px-3.5 py-2 text-xs font-semibold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            ATLAS Connector
+          </button>
           <button
             onClick={() => {
               if (drawerOpen) {
@@ -1390,9 +1489,16 @@ export default function App() {
       {/* Slide-Over Boilerplate Code & Terminal Command Drawer */}
       <BoilerplateDrawer
         isOpen={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          playToolTransitionSound('close');
+          setDrawerOpen(false);
+        }}
         activeSection={drawerSection}
-        onSectionChange={setDrawerSection}
+        onSectionChange={(sec) => {
+          playToolTransitionSound('switch');
+          setDrawerSection(sec);
+        }}
+        onZeusArenaDispatch={handleChainOfBalanceArenaDispatch}
       />
     </div>
   );

@@ -3,6 +3,7 @@ import {
   HermesMailContextSummary,
   ReadMailItem,
 } from '../types/arena';
+import { resolveApiUrl } from './apiBaseUrl';
 
 const HERMES_CREDENTIALS_STORAGE_KEY = 'tartarus_hermes_imap_credentials_v1';
 const HERMES_CONTEXT_STORAGE_KEY = 'tartarus_hermes_read_mail_context_v1';
@@ -228,7 +229,7 @@ export async function syncHermesReadMails(
     : 'demo-fallback';
 
   try {
-    const res = await fetch('/api/hermes/sync-read-mails', {
+    const res = await fetch(resolveApiUrl('/api/hermes/sync-read-mails'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

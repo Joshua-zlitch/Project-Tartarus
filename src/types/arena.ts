@@ -1,4 +1,11 @@
-export type AgentState = 'idle' | 'coding' | 'reviewing' | 'moving' | 'orchestrating' | 'docks';
+export type AgentState =
+  | 'idle'
+  | 'working'
+  | 'coding'
+  | 'reviewing'
+  | 'moving'
+  | 'orchestrating'
+  | 'docks';
 
 export interface ArenaAgent {
   id: string;

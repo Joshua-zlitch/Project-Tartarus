@@ -2,8 +2,11 @@ import React, { useEffect, useRef, useImperativeHandle, forwardRef } from 'react
 import Phaser from 'phaser';
 import { AgentState, ArenaAgent, ArenaWebSocketEvent } from '../types/arena';
 import {
+  playAgentSpawnSound,
   playDockProximityTick,
   playDockSnapSound,
+  playTaskSuccessSound,
+  playToolTransitionSound,
   playUndockSound,
 } from '../utils/soundEffects';
 
@@ -70,6 +73,16 @@ const STATE_VISUAL_CONFIG: Record<string, StateVisualSpec> = {
     pulseScale: 1.48,
     pulseDuration: 540,
     pulseSpeed: 0.0115, // Fastest command-frequency pulse
+  },
+  working: {
+    ringHex: 0x10b981,
+    accentHex: 0xf59e0b,
+    textHex: '#34D399',
+    iconKey: 'state-icon-coding',
+    symbol: '⚙',
+    pulseScale: 1.38,
+    pulseDuration: 680,
+    pulseSpeed: 0.0092, // Energetic active working cadence pulse
   },
   coding: {
     ringHex: 0x10b981,
@@ -406,13 +419,16 @@ class TartarusArenaScene extends Phaser.Scene {
     this.draggingAgentIds.clear();
     this.agentTaskMap.clear();
     this.clearAllIdleFlexes();
+    this.clearAllWorkVfx();
     this.clearAllOutputBubbles();
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.clearAllIdleFlexes();
+      this.clearAllWorkVfx();
     });
     this.events.once(Phaser.Scenes.Events.DESTROY, () => {
       this.clearAllIdleFlexes();
+      this.clearAllWorkVfx();
     });
 
     // Cyber-Olympus Pantheon Sanctum procedural background layers (all strictly depth < 0)
@@ -479,10 +495,12 @@ class TartarusArenaScene extends Phaser.Scene {
 
     this.syncDockedAgentPositions();
     this.renderCyberPantheonThrones(time);
-    this.updateAgentTaskProgressBars(delta);
+    this.updateAgentTaskProgressBars(delta, time);
+    this.updateAgentActiveWorkingVfx(time);
     this.updateAgentIdlePowerFlex(time, delta);
     this.updateAgentIdleBreathing(time);
     this.updateAgentStatusRings(time);
+    this.updateAgentFloatingStatusBadges(time);
     this.updateFloatingOutputBubbles();
   }
 
@@ -501,7 +519,7 @@ class TartarusArenaScene extends Phaser.Scene {
         | undefined;
       if (targetContainer && targetContainer.scene && targetContainer.active) {
         const floatOffsetY =
-          (bubble.getData('floatOffsetY') as number | undefined) ?? -72;
+          (bubble.getData('floatOffsetY') as number | undefined) ?? -86;
         const margin = 115;
         const viewW = this.scale.width || window.innerWidth;
         const clampedX = Phaser.Math.Clamp(
@@ -634,9 +652,9 @@ class TartarusArenaScene extends Phaser.Scene {
     bgGfx.lineTo(6, -tailH);
     bgGfx.strokePath();
 
-    const startOffsetY = -64;
-    const restOffsetY = -72;
-    const exitOffsetY = -86;
+    const startOffsetY = -78;
+    const restOffsetY = -86;
+    const exitOffsetY = -100;
 
     const margin = 115;
     const viewW = this.scale.width || window.innerWidth;
@@ -1933,8 +1951,8 @@ class TartarusArenaScene extends Phaser.Scene {
       return;
     }
 
-    if (stateKey === 'coding' || stateKey === 'active') {
-      // CODING: Fast energetic compile pulse (0.0085 rad/ms) with sawtooth wave & orbiting pixel data blocks
+    if (stateKey === 'coding' || stateKey === 'working' || stateKey === 'active') {
+      // CODING / WORKING: Fast energetic compile pulse (0.0085 rad/ms) with sawtooth wave & orbiting pixel data blocks
       const ringScale = 1 + pulse01 * 0.3;
       const waveCycle = ((time * 0.0018 + phase * 0.25) % 1 + 1) % 1;
       const echoScale = 1 + waveCycle * 0.52;
@@ -2087,10 +2105,11 @@ class TartarusArenaScene extends Phaser.Scene {
   }
 
   /**
-   * True Idle 'Breathing' Animation:
+   * True Idle 'Breathing' Animation + Active Working Cadence Layering:
    * Slightly scales and offsets each stationary character's body sprite using
    * a sine wave offset (Math.sin(time / 150 + phase) * 1.5) for vertical movement
-   * and subtle width squashing so they bob and breathe dynamically on screen.
+   * and subtle width squashing so they bob and breathe dynamically on screen,
+   * while layering any active Working Loop offsets or 30-frame Idle Flex offsets cleanly on top.
    */
   private updateAgentIdleBreathing(time: number) {
     this.agentContainers.forEach((container, agentId) => {
@@ -2125,6 +2144,7 @@ class TartarusArenaScene extends Phaser.Scene {
         } else {
           const speedDivisor =
             stateKey === 'orchestrating' ||
+            stateKey === 'working' ||
             stateKey === 'coding' ||
             stateKey === 'reviewing'
               ? 125
@@ -2136,7 +2156,7 @@ class TartarusArenaScene extends Phaser.Scene {
           const squashX = baseScale * (1 - Math.round(wave * 3) * 0.011);
           const stretchY = baseScale * (1 + Math.round(wave * 3) * 0.014);
 
-          // Layer any active Idle Power Flex micro-offset and dedicated 10 FPS (30-frame) Character Stance pose cleanly atop breathing
+          // Layer any active Idle Power Flex micro-offset, 10 FPS Character Stance pose, and Active Working cadence cleanly atop breathing
           const flexOffsetX = (container.getData('flexOffsetX') as number) || 0;
           const flexOffsetY = (container.getData('flexOffsetY') as number) || 0;
           const flexScaleX =
@@ -2163,28 +2183,37 @@ class TartarusArenaScene extends Phaser.Scene {
           const stanceContainerAngle =
             (container.getData('stanceContainerAngle') as number) || 0;
 
-          const totalOffsetX = flexOffsetX + stanceOffsetX;
-          const totalOffsetY = bobOffset + flexOffsetY + stanceOffsetY;
+          const workOffsetX = (container.getData('workOffsetX') as number) || 0;
+          const workOffsetY = (container.getData('workOffsetY') as number) || 0;
+          const workScaleX =
+            (container.getData('workScaleX') as number | undefined) ?? 1;
+          const workScaleY =
+            (container.getData('workScaleY') as number | undefined) ?? 1;
+          const workAngle = (container.getData('workAngle') as number) || 0;
+
+          const totalOffsetX = flexOffsetX + stanceOffsetX + workOffsetX;
+          const totalOffsetY =
+            bobOffset + flexOffsetY + stanceOffsetY + workOffsetY;
           const totalScaleX = Phaser.Math.Clamp(
-            squashX * flexScaleX * stanceScaleX,
+            squashX * flexScaleX * stanceScaleX * workScaleX,
             0.82,
             1.18
           );
           const totalScaleY = Phaser.Math.Clamp(
-            stretchY * flexScaleY * stanceScaleY,
+            stretchY * flexScaleY * stanceScaleY * workScaleY,
             0.82,
             1.18
           );
 
           agentSprite.setPosition(totalOffsetX, totalOffsetY);
           agentSprite.setScale(totalScaleX, totalScaleY);
-          agentSprite.setAngle(stanceAngle);
+          agentSprite.setAngle(stanceAngle + workAngle);
 
           container.setScale(stanceContainerScaleX, stanceContainerScaleY);
           container.setAngle(stanceContainerAngle);
 
           if (agentShadow) {
-            const liftDelta = flexOffsetY + stanceOffsetY;
+            const liftDelta = flexOffsetY + stanceOffsetY + workOffsetY;
             const groundPresence = Phaser.Math.Clamp(
               1 + liftDelta * 0.024,
               0.82,
@@ -2205,6 +2234,562 @@ class TartarusArenaScene extends Phaser.Scene {
         }
       }
     });
+  }
+
+  /**
+   * Determines whether an agent is currently in an active working / orchestrating / executing state
+   * (as opposed to idle, docked on a throne, or being dragged).
+   */
+  private isAgentInActiveWorkState(
+    agentId: string,
+    agent: ArenaAgent
+  ): boolean {
+    if (this.draggingAgentIds.has(agentId)) return false;
+    const stateKey = (agent.state || 'idle').toLowerCase();
+    if (stateKey === 'docks' || stateKey === 'idle' || stateKey === 'moving') {
+      return false;
+    }
+    const taskState = this.agentTaskMap.get(agentId);
+    const hasActiveTask = Boolean(taskState && taskState.active);
+    if (
+      stateKey === 'working' ||
+      stateKey === 'coding' ||
+      stateKey === 'reviewing' ||
+      stateKey === 'active'
+    ) {
+      return true;
+    }
+    if (stateKey === 'orchestrating') {
+      return hasActiveTask || agentId !== 'agent-zeus';
+    }
+    return hasActiveTask;
+  }
+
+  /**
+   * Cleanly clears an agent's active working VFX graphics and resets its working stance offsets
+   * back to neutral baseline when the agent transitions to idle, docks on a throne, is dragged, or is reset.
+   */
+  private cleanupAgentWorkVfx(agentId: string) {
+    const container = this.agentContainers.get(agentId);
+    if (!container || !container.scene) return;
+
+    const workUnderGfx = container.getByName(
+      'workUnderGfx'
+    ) as Phaser.GameObjects.Graphics | null;
+    if (workUnderGfx && workUnderGfx.scene) {
+      workUnderGfx.clear();
+    }
+
+    const workOverGfx = container.getByName(
+      'workOverGfx'
+    ) as Phaser.GameObjects.Graphics | null;
+    if (workOverGfx && workOverGfx.scene) {
+      workOverGfx.clear();
+    }
+
+    container.setData('workOffsetX', 0);
+    container.setData('workOffsetY', 0);
+    container.setData('workScaleX', 1);
+    container.setData('workScaleY', 1);
+    container.setData('workAngle', 0);
+    container.setData('lastWorkFrameRendered', -1);
+    container.setData('isWorkingVfxActive', false);
+  }
+
+  /**
+   * Clears all active working VFX across all agents (called on arena_reset, init_arena, and scene shutdown/destroy).
+   */
+  private clearAllWorkVfx() {
+    this.agentContainers.forEach((_container, agentId) => {
+      this.cleanupAgentWorkVfx(agentId);
+    });
+  }
+
+  /**
+   * Continuous ~10 FPS (100ms stepped cadence, 12-frame loop) Active Working Animation & VFX Loop
+   * for all 7 Pantheon gods while an agent is actively executing a task or orchestrating.
+   * Automatically pauses when docked ('docks'), idle ('idle'), or dragged.
+   */
+  private updateAgentActiveWorkingVfx(time: number) {
+    this.agentDataMap.forEach((agent, agentId) => {
+      const container = this.agentContainers.get(agentId);
+      if (!container || !container.scene || !container.active) return;
+
+      if (
+        container.getData('spawningVFX') ||
+        !this.isAgentInActiveWorkState(agentId, agent)
+      ) {
+        if (container.getData('isWorkingVfxActive')) {
+          this.cleanupAgentWorkVfx(agentId);
+        }
+        return;
+      }
+
+      // Ensure any idle flex is stopped while actively working
+      if (this.activeIdleFlexes.has(agentId)) {
+        this.cleanupAgentIdleFlex(agentId);
+      }
+
+      const phaseSeed = Math.round(
+        ((container.getData('breathPhase') as number) || 0) * 10
+      );
+      // 10 FPS discrete stepped frame (100ms per frame, 12 frames per cycle = 1.2s loop)
+      const globalStep = Math.floor(time / 100);
+      const workFrame = ((globalStep + phaseSeed) % 12 + 12) % 12;
+
+      const lastRendered = container.getData('lastWorkFrameRendered') as
+        | number
+        | undefined;
+      if (
+        lastRendered === workFrame &&
+        container.getData('isWorkingVfxActive')
+      ) {
+        return;
+      }
+
+      container.setData('lastWorkFrameRendered', workFrame);
+      container.setData('isWorkingVfxActive', true);
+
+      const workUnderGfx = container.getByName(
+        'workUnderGfx'
+      ) as Phaser.GameObjects.Graphics | null;
+      const workOverGfx = container.getByName(
+        'workOverGfx'
+      ) as Phaser.GameObjects.Graphics | null;
+
+      if (!workUnderGfx || !workOverGfx) return;
+
+      workUnderGfx.clear();
+      workOverGfx.clear();
+
+      const godKey = this.getTextureKeyForAgent(agent);
+      this.renderCharacterActiveWorkingFrame(
+        godKey,
+        workFrame,
+        container,
+        workUnderGfx,
+        workOverGfx
+      );
+    });
+  }
+
+  /**
+   * Renders one discrete 10 FPS frame (frame 0..11) of the role-matched Active Working Loop
+   * for each of the 7 Pantheon agents:
+   * - Zeus (Orchestrator — Imperial Gold & Arc Lightning)
+   * - Athena (Strategy & Conversation — Cyan Tactical Sigils)
+   * - Hephaestus (Backend & Infrastructure — Forge Ember & Hammer Sparks)
+   * - Helios (Frontend & Visuals — Solar Radiance & Prismatic Pulses)
+   * - Poseidon (API & Network — Tidal Current & Data Ripples)
+   * - Hades (Systems & Security — Shadow Violet & Warding Runes)
+   * - Hermes (Context Intel — Emerald-Gold Wind Stream & Scroll/Mail Pulses)
+   */
+  private renderCharacterActiveWorkingFrame(
+    godKey: string,
+    frame: number,
+    container: Phaser.GameObjects.Container,
+    underGfx: Phaser.GameObjects.Graphics,
+    overGfx: Phaser.GameObjects.Graphics
+  ) {
+    const setWorkPose = (
+      ox: number,
+      oy: number,
+      sx = 1,
+      sy = 1,
+      angle = 0
+    ) => {
+      container.setData('workOffsetX', ox);
+      container.setData('workOffsetY', oy);
+      container.setData('workScaleX', sx);
+      container.setData('workScaleY', sy);
+      container.setData('workAngle', angle);
+    };
+
+    const cy = 14;
+    const stepAngle = (frame / 12) * Math.PI * 2;
+
+    if (godKey === 'zeus') {
+      // 1. ZEUS (Orchestrator — Imperial Gold & Arc Lightning):
+      // Pulsing golden command aura ring around his feet, crackling upward/orbital arc sparks,
+      // and a rhythmic command-staff / authority pulse while coordinating tasks.
+      const isPulseBeat = frame % 4 === 0;
+      const hoverY = isPulseBeat ? -3.5 : frame % 2 === 0 ? -2.5 : -1.5;
+      const sx = isPulseBeat ? 1.04 : 1.01;
+      const sy = isPulseBeat ? 1.04 : 1.01;
+      setWorkPose(0, hoverY, sx, sy, 0);
+
+      // Pulsing golden command aura rings at feet
+      const outerRx = isPulseBeat ? 27 : 23 + (frame % 3);
+      const outerRy = isPulseBeat ? 11 : 9.5;
+      underGfx.fillStyle(0xf59e0b, isPulseBeat ? 0.24 : 0.14);
+      underGfx.fillEllipse(0, cy, outerRx * 2, outerRy * 2);
+      underGfx.lineStyle(2, 0xfef08a, 0.95);
+      underGfx.strokeEllipse(0, cy, outerRx * 2, outerRy * 2);
+      underGfx.lineStyle(1.2, 0xf59e0b, 0.8);
+      underGfx.strokeEllipse(0, cy, (outerRx - 5) * 2, (outerRy - 2) * 2);
+
+      // 4 cardinal golden command chevron nodes around the floor sigil
+      for (let i = 0; i < 4; i++) {
+        const a = stepAngle + (i * Math.PI) / 2;
+        const nx = Math.round(Math.cos(a) * (outerRx + 2));
+        const ny = Math.round(cy + Math.sin(a) * (outerRy + 1));
+        underGfx.fillStyle(0xfef08a, 0.95);
+        underGfx.fillRect(nx - 1.5, ny - 1.5, 3, 3);
+      }
+
+      // Crackling upward & orbital arc-lightning sparks around torso/hands
+      for (let b = 0; b < 3; b++) {
+        const arcAngle = stepAngle * 1.5 + (b * Math.PI * 2) / 3;
+        const sx0 = Math.round(Math.cos(arcAngle) * 18);
+        const sy0 = Math.round(-2 + Math.sin(arcAngle) * 10);
+        const mx = sx0 + ( (frame + b) % 2 === 0 ? 4 : -4 );
+        const my = sy0 - 7;
+        const ex = sx0 + ( (frame + b) % 2 === 0 ? -2 : 3 );
+        const ey = sy0 - 14;
+
+        overGfx.lineStyle(2, 0xf59e0b, 0.9);
+        overGfx.beginPath();
+        overGfx.moveTo(sx0, sy0);
+        overGfx.lineTo(mx, my);
+        overGfx.lineTo(ex, ey);
+        overGfx.strokePath();
+
+        overGfx.lineStyle(1, 0xffffff, 0.95);
+        overGfx.beginPath();
+        overGfx.moveTo(sx0, sy0);
+        overGfx.lineTo(mx, my);
+        overGfx.lineTo(ex, ey);
+        overGfx.strokePath();
+
+        overGfx.fillStyle(0xfef08a, 1);
+        overGfx.fillRect(ex - 1, ey - 1, 2, 2);
+      }
+
+      // Rhythmic command-staff / authority pulse overhead on beat frames
+      if (isPulseBeat || frame % 4 === 1) {
+        const crownR = isPulseBeat ? 14 : 19;
+        overGfx.lineStyle(1.5, 0xfef08a, isPulseBeat ? 0.95 : 0.55);
+        overGfx.strokeCircle(0, -20, crownR);
+        overGfx.fillStyle(0xffffff, 0.95);
+        overGfx.fillRect(-1.5, -22, 3, 3);
+      }
+      return;
+    }
+
+    if (godKey === 'athena') {
+      // 2. ATHENA (Strategy & Conversation — Cyan Tactical Sigils):
+      // Rotating geometric/tactical cyan holographic rings or scan pulses and composed cadence shifts.
+      const shiftX = frame % 6 < 3 ? -1 : 1;
+      const shiftY = frame % 2 === 0 ? -1 : 0;
+      const tilt = frame % 6 < 3 ? -1.2 : 1.2;
+      setWorkPose(shiftX, shiftY, 1.01, 1.01, tilt);
+
+      // Rotating hexagonal tactical cyan sigil at feet
+      const hexRx = 23;
+      const hexRy = 9.5;
+      underGfx.fillStyle(0x06b6d4, 0.14);
+      underGfx.fillEllipse(0, cy, hexRx * 2, hexRy * 2);
+      underGfx.lineStyle(1.5, 0x22d3ee, 0.92);
+      underGfx.beginPath();
+      for (let i = 0; i <= 6; i++) {
+        const a = stepAngle + (i * Math.PI) / 3;
+        const px = Math.round(Math.cos(a) * hexRx);
+        const py = Math.round(cy + Math.sin(a) * hexRy);
+        if (i === 0) underGfx.moveTo(px, py);
+        else underGfx.lineTo(px, py);
+      }
+      underGfx.strokePath();
+
+      // Tactical scan-line sweep & holographic HUD brackets around Athena
+      const scanY = -18 + (frame % 6) * 4;
+      overGfx.lineStyle(1.2, 0x67e8f9, 0.85);
+      overGfx.lineBetween(-15, scanY, 15, scanY);
+
+      // Left & right cyan tactical HUD brackets [ ]
+      const bracketX = 18 + (frame % 2);
+      overGfx.lineStyle(1.5, 0x22d3ee, 0.95);
+      overGfx.beginPath();
+      overGfx.moveTo(-bracketX + 4, -16);
+      overGfx.lineTo(-bracketX, -16);
+      overGfx.lineTo(-bracketX, 2);
+      overGfx.lineTo(-bracketX + 4, 2);
+      overGfx.moveTo(bracketX - 4, -16);
+      overGfx.lineTo(bracketX, -16);
+      overGfx.lineTo(bracketX, 2);
+      overGfx.lineTo(bracketX - 4, 2);
+      overGfx.strokePath();
+
+      // 3 orbiting cyan diamond data nodes
+      for (let i = 0; i < 3; i++) {
+        const a = -stepAngle + (i * Math.PI * 2) / 3;
+        const dx = Math.round(Math.cos(a) * 19);
+        const dy = Math.round(-7 + Math.sin(a) * 8);
+        overGfx.fillStyle(i === 0 ? 0xe0f2fe : 0x22d3ee, 0.95);
+        overGfx.fillRect(dx - 1.5, dy - 1.5, 3, 3);
+      }
+      return;
+    }
+
+    if (godKey === 'hephaestus') {
+      // 3. HEPHAESTUS (Backend & Infrastructure — Forge Ember & Hammer Sparks):
+      // Rhythmic forward forge-strike cadence with flying hot amber/crimson anvil sparks and heat glow.
+      const subStep = frame % 6; // Two 6-frame hammer cycles per 12-frame loop
+      let ox = 0;
+      let oy = 0;
+      let sx = 1;
+      let sy = 1;
+      let angle = 0;
+
+      if (subStep === 0 || subStep === 1) {
+        // Hammer wind-up
+        ox = -1.5;
+        oy = -1.5;
+        sx = 0.98;
+        sy = 1.04;
+        angle = -3.5;
+      } else if (subStep === 2) {
+        // Heavy downward anvil strike lunge!
+        ox = 2.5;
+        oy = 1.5;
+        sx = 1.07;
+        sy = 0.93;
+        angle = 5;
+      } else if (subStep === 3) {
+        // Anvil rebound & spark burst
+        ox = 1.5;
+        oy = 0.5;
+        sx = 1.03;
+        sy = 0.97;
+        angle = 2.5;
+      } else {
+        // Bellows recovery
+        ox = 0;
+        oy = -0.5;
+        sx = 1;
+        sy = 1;
+        angle = 0;
+      }
+      setWorkPose(ox, oy, sx, sy, angle);
+
+      // Molten forge heat glow ring at feet
+      const isStrike = subStep === 2 || subStep === 3;
+      underGfx.fillStyle(isStrike ? 0xef4444 : 0xea580c, isStrike ? 0.28 : 0.16);
+      underGfx.fillEllipse(0, cy, isStrike ? 50 : 44, isStrike ? 20 : 18);
+      underGfx.lineStyle(2, isStrike ? 0xfbbf24 : 0xf97316, 0.95);
+      underGfx.strokeEllipse(0, cy, isStrike ? 50 : 44, isStrike ? 20 : 18);
+
+      // Spectral anvil impact node at front-right (x = 12, y = 4)
+      const anvilX = 12;
+      const anvilY = 4;
+      overGfx.fillStyle(0x334155, 0.9);
+      overGfx.fillRect(anvilX - 5, anvilY, 10, 5);
+      overGfx.fillStyle(isStrike ? 0xfef08a : 0xf97316, 0.95);
+      overGfx.fillRect(anvilX - 6, anvilY - 2, 12, 3);
+
+      // Flying hot amber/crimson/gold anvil sparks
+      const sparkProgress = subStep >= 2 ? subStep - 1 : 1;
+      const sparkColors = [0xfef08a, 0xfbbf24, 0xf97316, 0xef4444];
+      const sparkVectors: Array<[number, number]> = [
+        [-7, -10],
+        [-3, -15],
+        [2, -16],
+        [7, -13],
+        [10, -8],
+        [-9, -5],
+        [6, -4],
+      ];
+      for (let i = 0; i < sparkVectors.length; i++) {
+        const [vx, vy] = sparkVectors[i];
+        const spX = Math.round(anvilX + (vx * sparkProgress) / 2.2);
+        const spY = Math.round(
+          anvilY - 2 + (vy * sparkProgress) / 2.2 + sparkProgress * 1.2
+        );
+        const col = sparkColors[(i + frame) % sparkColors.length];
+        overGfx.fillStyle(col, isStrike ? 1 : 0.78);
+        overGfx.fillRect(spX - 1, spY - 1, isStrike && i % 2 === 0 ? 3 : 2, isStrike && i % 2 === 0 ? 3 : 2);
+      }
+      return;
+    }
+
+    if (godKey === 'helios') {
+      // 4. HELIOS (Frontend & Visuals — Solar Radiance & Prismatic Pulses):
+      // Warm golden-white solar flare pulses, rotating light motes, and crisp UI/visual cadence shifts.
+      const floatY = -1.5 + Math.round(Math.sin(stepAngle) * 1.5);
+      const tilt = Math.round(Math.cos(stepAngle) * 2);
+      setWorkPose(0, floatY, 1.02, 1.02, tilt);
+
+      // Solar flare starburst ring at feet
+      const flareScale = 1 + (frame % 3) * 0.08;
+      const rx = 22 * flareScale;
+      const ry = 9 * flareScale;
+      underGfx.fillStyle(0xfacc15, 0.18);
+      underGfx.fillEllipse(0, cy, rx * 2, ry * 2);
+      underGfx.lineStyle(1.8, 0xfef08a, 0.95);
+      underGfx.strokeEllipse(0, cy, rx * 2, ry * 2);
+
+      // 8 radial solar spikes around feet
+      for (let i = 0; i < 8; i++) {
+        const a = stepAngle * 0.5 + (i * Math.PI) / 4;
+        const rInX = Math.cos(a) * rx;
+        const rInY = cy + Math.sin(a) * ry;
+        const reach = i % 2 === 0 ? 5 : 3;
+        const rOutX = Math.cos(a) * (rx + reach);
+        const rOutY = cy + Math.sin(a) * (ry + reach * 0.45);
+        underGfx.lineStyle(1.4, i % 2 === 0 ? 0xfef08a : 0xf59e0b, 0.9);
+        underGfx.lineBetween(rInX, rInY, rOutX, rOutY);
+      }
+
+      // Rotating prismatic light motes & crisp UI corner frames around Helios
+      const moteColors = [0xfef08a, 0xfacc15, 0x38bdf8, 0xf59e0b, 0xffffff, 0xfde047];
+      for (let i = 0; i < 6; i++) {
+        const a = stepAngle + (i * Math.PI) / 3;
+        const mx = Math.round(Math.cos(a) * 21);
+        const my = Math.round(-7 + Math.sin(a) * 10);
+        const col = moteColors[(i + frame) % moteColors.length];
+        overGfx.fillStyle(col, 0.95);
+        overGfx.fillRect(mx - 1.5, my - 1.5, 3, 3);
+        if ((i + frame) % 2 === 0) {
+          // Crisp pixel cross-sparkle (+)
+          overGfx.fillRect(mx - 3, my - 0.5, 6, 1);
+          overGfx.fillRect(mx - 0.5, my - 3, 1, 6);
+        }
+      }
+      return;
+    }
+
+    if (godKey === 'poseidon') {
+      // 5. POSEIDON (API & Network — Tidal Current & Data Ripples):
+      // Flowing sea-cyan wave/ripple rings and surging stream particles representing data/API flow.
+      const swayX = Math.round(Math.sin(stepAngle) * 2);
+      const surgeY = frame % 4 < 2 ? -1.5 : 0.5;
+      const tilt = Math.round(Math.sin(stepAngle) * 2.5);
+      setWorkPose(swayX, surgeY, 1.01, 1.02, tilt);
+
+      // Dual concentric expanding sea-cyan tidal ripple rings at feet
+      const ripple1 = (frame % 6) / 6;
+      const ripple2 = ((frame + 3) % 6) / 6;
+      const r1x = 14 + ripple1 * 15;
+      const r1y = 6 + ripple1 * 6;
+      const r2x = 14 + ripple2 * 15;
+      const r2y = 6 + ripple2 * 6;
+
+      underGfx.fillStyle(0x06b6d4, 0.15);
+      underGfx.fillEllipse(0, cy, 44, 18);
+      underGfx.lineStyle(1.8, 0x38bdf8, 1 - ripple1 * 0.65);
+      underGfx.strokeEllipse(0, cy, r1x * 2, r1y * 2);
+      underGfx.lineStyle(1.6, 0x22d3ee, 1 - ripple2 * 0.65);
+      underGfx.strokeEllipse(0, cy, r2x * 2, r2y * 2);
+
+      // Surging tidal stream arcs & rising data-stream particles
+      for (let stream = 0; stream < 2; stream++) {
+        const dir = stream === 0 ? 1 : -1;
+        overGfx.lineStyle(1.6, stream === 0 ? 0x38bdf8 : 0x06b6d4, 0.88);
+        overGfx.beginPath();
+        for (let seg = 0; seg <= 6; seg++) {
+          const sy = 10 - seg * 5;
+          const sx = Math.round(
+            dir * Math.sin(stepAngle + seg * 0.7) * (15 + seg * 0.8)
+          );
+          if (seg === 0) overGfx.moveTo(sx, sy);
+          else overGfx.lineTo(sx, sy);
+        }
+        overGfx.strokePath();
+      }
+
+      // 5 surging cyan/foam data packet droplets
+      for (let i = 0; i < 5; i++) {
+        const pStep = (frame + i * 2) % 12;
+        const py = 11 - pStep * 2.6;
+        const px = Math.round(Math.cos(stepAngle + i * 1.3) * 18);
+        overGfx.fillStyle(i % 2 === 0 ? 0xe0f2fe : 0x38bdf8, 0.95);
+        overGfx.fillRect(px - 1.5, Math.round(py) - 1.5, 3, 3);
+      }
+      return;
+    }
+
+    if (godKey === 'hades') {
+      // 6. HADES (Systems & Security — Shadow Violet & Warding Runes):
+      // Grounded violet/obsidian shadow-pulse ring and sharp ward/security glyphs while auditing or debugging.
+      const scanShiftX = frame % 4 === 0 ? -1 : frame % 4 === 2 ? 1 : 0;
+      const sentinelY = frame % 3 === 0 ? -1 : 0;
+      setWorkPose(scanShiftX, sentinelY, 1.03, 1.0, 0);
+
+      // Grounded obsidian & violet shadow-pulse ward ring at feet
+      const wardPulse = frame % 2 === 0 ? 24 : 22;
+      underGfx.fillStyle(0x1e1b4b, 0.55);
+      underGfx.fillEllipse(0, cy, wardPulse * 2, 19);
+      underGfx.lineStyle(2, 0xa855f7, 0.95);
+      underGfx.strokeEllipse(0, cy, wardPulse * 2, 19);
+      underGfx.lineStyle(1, 0xc084fc, 0.75);
+      underGfx.strokeEllipse(0, cy, (wardPulse - 5) * 2, 14);
+
+      // 4 orbiting diamond warding runes around perimeter
+      for (let i = 0; i < 4; i++) {
+        const a = stepAngle + (i * Math.PI) / 2;
+        const rx = Math.round(Math.cos(a) * 20);
+        const ry = Math.round(-6 + Math.sin(a) * 9);
+
+        overGfx.fillStyle(0x3b0764, 0.9);
+        overGfx.fillRect(rx - 3, ry - 3, 6, 6);
+        overGfx.lineStyle(1.4, i % 2 === 0 ? 0xe9d5ff : 0xa855f7, 0.95);
+        overGfx.strokeRect(rx - 3, ry - 3, 6, 6);
+        overGfx.fillStyle(0xe9d5ff, 1);
+        overGfx.fillRect(rx - 1, ry - 1, 2, 2);
+      }
+
+      // Sharp vertical violet security-audit scanner bar sweeping across guard zone
+      const sweepPositions = [-14, -9, -4, 1, 6, 11, 14, 11, 6, 1, -4, -9];
+      const beamX = sweepPositions[frame % sweepPositions.length];
+      overGfx.lineStyle(1.5, 0xc084fc, 0.85);
+      overGfx.lineBetween(beamX, -20, beamX, 10);
+      overGfx.fillStyle(0xe9d5ff, 0.95);
+      overGfx.fillRect(beamX - 1.5, -21, 3, 3);
+      return;
+    }
+
+    // 7. HERMES (Context Intel — Emerald-Gold Wind Stream & Scroll/Mail Pulses):
+    // Swift wind-streak gusts, emerald/gold trail particles, and crisp intel-sync pulses while fetching/processing context.
+    const runnerX = frame % 4 < 2 ? 1.5 : -1;
+    const runnerY = frame % 2 === 0 ? -2.5 : -0.5;
+    const runnerAngle = frame % 4 < 2 ? 3 : 1;
+    setWorkPose(runnerX, runnerY, 1.02, 1.02, runnerAngle);
+
+    // Emerald-gold slipstream ring at feet
+    underGfx.fillStyle(0x10b981, 0.18);
+    underGfx.fillEllipse(0, cy, 46, 18);
+    underGfx.lineStyle(1.8, 0x34d399, 0.95);
+    underGfx.strokeEllipse(0, cy, 46, 18);
+    underGfx.lineStyle(1.2, 0xfcd34d, 0.85);
+    underGfx.strokeEllipse(0, cy, 34, 13);
+
+    // Swift horizontal wind-streak gusts across Hermes's silhouette
+    const windStreaks: Array<{ y: number; len: number; col: number }> = [
+      { y: -16, len: 14, col: 0x34d399 },
+      { y: -6, len: 18, col: 0xa7f3d0 },
+      { y: 4, len: 15, col: 0xfcd34d },
+      { y: 11, len: 12, col: 0x10b981 },
+    ];
+    for (let i = 0; i < windStreaks.length; i++) {
+      const ws = windStreaks[i];
+      const slide = ((frame * 5 + i * 7) % 24) - 12;
+      overGfx.lineStyle(1.5, ws.col, 0.9);
+      overGfx.lineBetween(slide - ws.len / 2, ws.y, slide + ws.len / 2, ws.y);
+    }
+
+    // 2 orbiting golden scroll / mail-intel packet pulses around Hermes
+    for (let m = 0; m < 2; m++) {
+      const a = stepAngle + m * Math.PI;
+      const mx = Math.round(Math.cos(a) * 20);
+      const my = Math.round(-9 + Math.sin(a) * 8);
+
+      // Pixel scroll/mail envelope badge (7x5) with gold border & emerald seal
+      overGfx.fillStyle(0x064e3b, 0.95);
+      overGfx.fillRect(mx - 3, my - 2, 7, 5);
+      overGfx.lineStyle(1.2, 0xfcd34d, 1);
+      overGfx.strokeRect(mx - 3, my - 2, 7, 5);
+      overGfx.fillStyle(0x34d399, 1);
+      overGfx.fillRect(mx - 1, my - 1, 2, 2);
+    }
   }
 
   /**
@@ -2342,7 +2927,7 @@ class TartarusArenaScene extends Phaser.Scene {
    * Advances each idle agent's idleElapsedMs and triggers their character-specific
    * 3.0-second (30 frames @ 10 FPS) Idle Stance + Power Flex animation after a randomized
    * 12,000ms–18,000ms cooldown while state === 'idle' and not dragging.
-   * Explicitly includes Zeus alongside Athena, Hephaestus, Helios, Poseidon, and Hades.
+   * Explicitly includes Zeus alongside Athena, Hephaestus, Helios, Poseidon, Hades, and Hermes.
    */
   private updateAgentIdlePowerFlex(time: number, delta: number) {
     const dt = Math.min(Math.max(delta, 0), 100);
@@ -2364,21 +2949,14 @@ class TartarusArenaScene extends Phaser.Scene {
 
       const stateKey = (agent.state || 'idle').toLowerCase();
       const isDragging = this.draggingAgentIds.has(agentId);
-      const taskState = this.agentTaskMap.get(agentId);
-      const hasActiveTask = Boolean(taskState && taskState.active);
+      const isWorkingNow = this.isAgentInActiveWorkState(agentId, agent);
 
-      const isActiveState =
-        stateKey === 'coding' ||
-        stateKey === 'reviewing' ||
-        stateKey === 'moving' ||
-        stateKey === 'active' ||
-        (stateKey === 'orchestrating' && hasActiveTask);
+      const isActiveState = isWorkingNow || stateKey === 'moving';
 
       const isEligibleIdle =
-        stateKey === 'idle' ||
-        (agentId === 'agent-zeus' &&
-          stateKey === 'orchestrating' &&
-          !hasActiveTask);
+        !isWorkingNow &&
+        (stateKey === 'idle' ||
+          (agentId === 'agent-zeus' && stateKey === 'orchestrating'));
 
       if (isDragging || isActiveState || !isEligibleIdle) {
         if (tracker.isFlexing || this.activeIdleFlexes.has(agentId)) {
@@ -4894,7 +5472,7 @@ class TartarusArenaScene extends Phaser.Scene {
    * When the bar reaches 100%, it clears the bar and snaps the agent's visual state back to 'idle'
    * (unless the agent has been docked to the terminal).
    */
-  private updateAgentTaskProgressBars(delta: number) {
+  private updateAgentTaskProgressBars(delta: number, time = 0) {
     const dt = Math.min(Math.max(delta, 4), 100);
 
     this.agentTaskMap.forEach((taskState, agentId) => {
@@ -4911,6 +5489,8 @@ class TartarusArenaScene extends Phaser.Scene {
 
       if (!taskState.active || agent.state === 'docks') {
         taskState.active = false;
+        container.setData('taskProgress01', 0);
+        this.cleanupAgentWorkVfx(agentId);
         return;
       }
 
@@ -4920,17 +5500,26 @@ class TartarusArenaScene extends Phaser.Scene {
         0,
         1
       );
+      container.setData('taskProgress01', progress);
 
       if (progress < 1) {
+        const phase = (container.getData('breathPhase') as number) || 0;
+        const floatBob = Math.sin(time * 0.0042 + phase) * 1.4;
         this.drawPixelTaskProgressBar(
           taskBarGraphics,
           progress,
-          taskState.barColorHex
+          taskState.barColorHex,
+          time,
+          phase,
+          floatBob
         );
       } else {
-        // Task execution finished: clear bar and snap agent state back to 'idle'
+        // Task execution finished: clear bar, stop active working VFX loop, play task success chime, and snap agent state back to 'idle'
         taskState.active = false;
+        container.setData('taskProgress01', 0);
         taskBarGraphics.clear();
+        this.cleanupAgentWorkVfx(agentId);
+        playTaskSuccessSound();
 
         const idleAgent: ArenaAgent = {
           ...agent,
@@ -4945,42 +5534,310 @@ class TartarusArenaScene extends Phaser.Scene {
         }
       }
     });
+
+    // For any agent in an active working state without an active timed entry in agentTaskMap,
+    // render a continuous live indeterminate shimmer bar so active tasks always display live progress feedback.
+    this.agentDataMap.forEach((agent, agentId) => {
+      const container = this.agentContainers.get(agentId);
+      if (!container) return;
+
+      const taskState = this.agentTaskMap.get(agentId);
+      if (taskState && taskState.active) return;
+
+      const taskBarGraphics = container.getByName(
+        'taskProgressBar'
+      ) as Phaser.GameObjects.Graphics | null;
+      if (!taskBarGraphics) return;
+
+      if (this.isAgentInActiveWorkState(agentId, agent)) {
+        const phase = (container.getData('breathPhase') as number) || 0;
+        const cycle01 =
+          (((time * 0.00045 + phase * 0.2) % 1) + 1) % 1;
+        const smoothProgress = 0.18 + 0.76 * (0.5 - 0.5 * Math.cos(cycle01 * Math.PI * 2));
+        container.setData('taskProgress01', smoothProgress);
+        const agentColorNum = Phaser.Display.Color.HexStringToColor(
+          agent.color || '#10B981'
+        ).color;
+        const floatBob = Math.sin(time * 0.0042 + phase) * 1.4;
+        taskBarGraphics.clear();
+        this.drawPixelTaskProgressBar(
+          taskBarGraphics,
+          smoothProgress,
+          agentColorNum,
+          time,
+          phase,
+          floatBob
+        );
+      } else {
+        container.setData('taskProgress01', 0);
+      }
+    });
   }
 
   /**
-   * Draws a crisp horizontal progress bar above the agent's roleTag (y = -62).
+   * Draws an enhanced live horizontal progress bar directly beneath the floating status badge (y = -58)
+   * featuring segmented pixel cells, sub-segment smooth energy fill, scanning shimmer wave, and leading spark.
    */
   private drawPixelTaskProgressBar(
     g: Phaser.GameObjects.Graphics,
     progress: number,
-    barColorHex: number
+    barColorHex: number,
+    time = 0,
+    phase = 0,
+    floatOffsetY = 0
   ) {
-    const barWidth = 38;
+    const barWidth = 52;
     const barHeight = 6;
     const x = -Math.floor(barWidth / 2);
-    const y = -62;
+    const y = Math.round((-58 + floatOffsetY) * 2) / 2;
 
-    g.fillStyle(0x090d16, 0.95);
+    const pulse01 = (Math.sin(time * 0.009 + phase) + 1) * 0.5;
+
+    // Outer ambient glow halo
+    g.fillStyle(barColorHex, 0.12 + pulse01 * 0.14);
+    g.fillRect(x - 3, y - 2, barWidth + 6, barHeight + 4);
+
+    // Obsidian track chassis & pulsing border
+    g.fillStyle(0x05080f, 0.96);
     g.fillRect(x - 1, y - 1, barWidth + 2, barHeight + 2);
-    g.lineStyle(1, 0x334155, 0.95);
+    g.lineStyle(1, barColorHex, 0.55 + pulse01 * 0.4);
     g.strokeRect(x - 1, y - 1, barWidth + 2, barHeight + 2);
 
-    g.fillStyle(0x111827, 0.95);
+    // Inner dark trough
+    g.fillStyle(0x0f172a, 0.96);
     g.fillRect(x, y, barWidth, barHeight);
 
-    const totalSegments = 9;
-    const filledSegments = Math.max(
-      1,
-      Math.round(Phaser.Math.Clamp(progress, 0, 1) * totalSegments)
-    );
+    const clamped = Phaser.Math.Clamp(progress, 0.04, 1);
+    const totalSegments = 13;
+    const exactSegments = clamped * totalSegments;
+    const fullSegments = Math.max(1, Math.floor(exactSegments));
     const segWidth = 3;
     const segGap = 1;
 
-    for (let i = 0; i < filledSegments; i++) {
+    // Shimmer wave position sweeping left-to-right across filled segments
+    const shimmerNorm = (((time * 0.0024 + phase * 0.3) % 1) + 1) % 1;
+    const shimmerSegIdx = shimmerNorm * fullSegments;
+
+    for (let i = 0; i < totalSegments; i++) {
       const segX = x + 1 + i * (segWidth + segGap);
-      g.fillStyle(barColorHex, 1);
-      g.fillRect(segX, y + 1, segWidth, barHeight - 2);
+      if (i < fullSegments) {
+        const distFromShimmer = Math.abs(i - shimmerSegIdx);
+        const isShimmerPeak = distFromShimmer < 1.35;
+        g.fillStyle(isShimmerPeak ? 0xffffff : barColorHex, isShimmerPeak ? 0.98 : 0.92);
+        g.fillRect(segX, y + 1, segWidth, barHeight - 2);
+
+        // Top specular 1px highlight strip
+        g.fillStyle(0xffffff, isShimmerPeak ? 0.85 : 0.35);
+        g.fillRect(segX, y + 1, segWidth, 1);
+      } else {
+        // Unfilled subtle grid cell
+        g.fillStyle(0x1e293b, 0.65);
+        g.fillRect(segX, y + 1, segWidth, barHeight - 2);
+      }
     }
+
+    // Leading energy head spark at the frontier of the progress bar
+    const headX = x + 1 + Math.min(totalSegments - 1, fullSegments - 1) * (segWidth + segGap) + segWidth - 1;
+    g.fillStyle(0xffffff, 0.85 + pulse01 * 0.15);
+    g.fillRect(headX, y, 2, barHeight);
+  }
+
+  /**
+   * Renders and animates the floating status badge (`statusBadgeGfx` + `statusBadgeText`)
+   * and synchronizes subtle vertical pulse float on `roleTag` and `nameTag` above each agent.
+   * Displays live status icons, pulsing beacon indicators, and live task completion percentages
+   * during active specialist tasks (`working`, `coding`, `reviewing`, `orchestrating`).
+   */
+  private updateAgentFloatingStatusBadges(time: number) {
+    this.agentContainers.forEach((container, agentId) => {
+      const agent = this.agentDataMap.get(agentId);
+      if (!agent || !container.scene || !container.active) return;
+
+      const badgeGfx = container.getByName(
+        'statusBadgeGfx'
+      ) as Phaser.GameObjects.Graphics | null;
+      const badgeText = container.getByName(
+        'statusBadgeText'
+      ) as Phaser.GameObjects.Text | null;
+      const roleTag = container.getByName(
+        'roleTag'
+      ) as Phaser.GameObjects.Text | null;
+      const nameTag = container.getByName(
+        'nameTag'
+      ) as Phaser.GameObjects.Text | null;
+
+      if (!badgeGfx || !badgeText) return;
+
+      const phase = (container.getData('breathPhase') as number) || 0;
+      const isDragging = this.draggingAgentIds.has(agentId);
+      const isWorking = this.isAgentInActiveWorkState(agentId, agent);
+      const rawStateKey = isDragging
+        ? 'moving'
+        : ((container.getData('statusState') as string) ||
+            agent.state ||
+            'idle'
+          ).toLowerCase();
+
+      const spec = this.getStateVisualSpec(rawStateKey);
+      const agentColorNum = Phaser.Display.Color.HexStringToColor(
+        agent.color || '#F59E0B'
+      ).color;
+
+      const pulseWave = Math.sin(time * spec.pulseSpeed + phase);
+      const pulse01 = (pulseWave + 1) * 0.5;
+
+      // Vertical floating bob (more pronounced during active specialist work)
+      const floatSpeed = isWorking ? 0.0042 : 0.0024;
+      const floatAmp = isWorking ? 1.4 : 0.65;
+      const floatBob = Math.sin(time * floatSpeed + phase) * floatAmp;
+
+      // Synchronize subtle micro-float and scale pulse on roleTag and nameTag
+      if (roleTag) {
+        roleTag.setPosition(0, Math.round((-46 + floatBob * 0.55) * 2) / 2);
+        roleTag.setColor(isWorking ? '#E2E8F0' : '#94A3B8');
+      }
+      if (nameTag) {
+        nameTag.setPosition(0, Math.round((-31 + floatBob * 0.35) * 2) / 2);
+        const nameScale = isWorking ? 1 + pulse01 * 0.035 : 1;
+        nameTag.setScale(nameScale);
+      }
+
+      // Compute live status label and progress percentage
+      const taskState = this.agentTaskMap.get(agentId);
+      const storedProgress =
+        (container.getData('taskProgress01') as number | undefined) ?? 0;
+      const hasLiveProgress =
+        isWorking && ((taskState && taskState.active) || storedProgress > 0);
+      const pct = Phaser.Math.Clamp(
+        Math.round(
+          (taskState && taskState.active
+            ? taskState.elapsedMs / Math.max(1, taskState.durationMs)
+            : storedProgress) * 100
+        ),
+        1,
+        99
+      );
+
+      let statusLabel = '';
+      if (isDragging || rawStateKey === 'moving') {
+        statusLabel = `${spec.symbol} REPOSITION`;
+      } else if (rawStateKey === 'docks') {
+        statusLabel = `${spec.symbol} DOCKED`;
+      } else if (isWorking) {
+        const stateTitle =
+          rawStateKey === 'orchestrating'
+            ? 'ORCHESTRATING'
+            : rawStateKey === 'coding'
+              ? 'CODING'
+              : rawStateKey === 'reviewing'
+                ? 'REVIEWING'
+                : 'WORKING';
+        statusLabel = hasLiveProgress
+          ? `${spec.symbol} ${stateTitle} · ${pct}%`
+          : `${spec.symbol} ${stateTitle}`;
+      } else if (rawStateKey === 'orchestrating' && agentId === 'agent-zeus') {
+        statusLabel = '⚡ COMMAND READY';
+      } else {
+        statusLabel = '● STANDBY';
+      }
+
+      if (badgeText.text !== statusLabel) {
+        badgeText.setText(statusLabel);
+      }
+      badgeText.setColor(
+        isWorking || isDragging || rawStateKey === 'docks'
+          ? spec.textHex
+          : agentId === 'agent-zeus'
+            ? '#FDE047'
+            : '#94A3B8'
+      );
+
+      // Position badge above the progress bar when actively working (y = -69) or directly above roleTag when idle (y = -61)
+      const baseBadgeY = isWorking ? -69 : -61;
+      const badgeY = Math.round((baseBadgeY + floatBob) * 2) / 2;
+
+      // Leave 7px on the left inside the badge pill for the live pulsing status beacon dot
+      const beaconLeadPx = 5;
+      const badgeScale = isWorking ? 1 + pulse01 * 0.04 : 1;
+      badgeText.setPosition(beaconLeadPx, badgeY);
+      badgeText.setScale(badgeScale);
+
+      const textW = Math.ceil(badgeText.width * badgeScale);
+      const textH = Math.ceil(badgeText.height * badgeScale);
+      const pillW = Math.max(48, textW + 18);
+      const pillH = Math.max(13, textH + 4);
+      const pillX = -Math.round(pillW / 2);
+      const pillY = Math.round(badgeY - pillH / 2);
+
+      badgeGfx.clear();
+
+      const primaryHex =
+        isWorking || isDragging || rawStateKey === 'docks'
+          ? spec.ringHex
+          : agentColorNum;
+
+      // Outer pulsing aura halo when actively working or dragging
+      if (isWorking || isDragging) {
+        const haloExpand = 2 + pulse01 * 2.5;
+        badgeGfx.fillStyle(primaryHex, 0.1 + pulse01 * 0.14);
+        badgeGfx.fillRect(
+          pillX - haloExpand,
+          pillY - haloExpand * 0.6,
+          pillW + haloExpand * 2,
+          pillH + haloExpand * 1.2
+        );
+        badgeGfx.lineStyle(1, spec.accentHex, 0.25 + pulse01 * 0.45);
+        badgeGfx.strokeRect(
+          pillX - 1.5,
+          pillY - 1.5,
+          pillW + 3,
+          pillH + 3
+        );
+      }
+
+      // Main obsidian badge plate
+      badgeGfx.fillStyle(0x060a12, isWorking ? 0.95 : 0.88);
+      badgeGfx.fillRect(pillX, pillY, pillW, pillH);
+
+      // Crisp state-tinted border with smooth alpha pulse
+      const borderAlpha = isWorking
+        ? 0.65 + pulse01 * 0.35
+        : rawStateKey === 'docks'
+          ? 0.55 + pulse01 * 0.25
+          : 0.35 + pulse01 * 0.2;
+      badgeGfx.lineStyle(isWorking ? 1.25 : 1, primaryHex, borderAlpha);
+      badgeGfx.strokeRect(pillX, pillY, pillW, pillH);
+
+      // Left & right cyber corner bracket accents during active tasks
+      if (isWorking) {
+        badgeGfx.fillStyle(spec.accentHex, 0.85 + pulse01 * 0.15);
+        badgeGfx.fillRect(pillX, pillY, 2, 2);
+        badgeGfx.fillRect(pillX, pillY + pillH - 2, 2, 2);
+        badgeGfx.fillRect(pillX + pillW - 2, pillY, 2, 2);
+        badgeGfx.fillRect(pillX + pillW - 2, pillY + pillH - 2, 2, 2);
+      }
+
+      // Live pulsing status beacon indicator inside the left edge of the badge
+      const dotX = pillX + 6;
+      const dotY = badgeY;
+      if (isWorking || isDragging) {
+        // Expanding sonar pulse ring around the beacon dot
+        const ringRadius = 2.2 + pulse01 * 2.6;
+        badgeGfx.lineStyle(1, primaryHex, (1 - pulse01) * 0.85);
+        badgeGfx.strokeCircle(dotX, dotY, ringRadius);
+
+        badgeGfx.fillStyle(primaryHex, 0.95);
+        badgeGfx.fillCircle(dotX, dotY, 2.2);
+        badgeGfx.fillStyle(0xffffff, 0.75 + pulse01 * 0.25);
+        badgeGfx.fillRect(dotX - 0.5, dotY - 0.5, 1, 1);
+      } else {
+        badgeGfx.fillStyle(
+          rawStateKey === 'docks' ? 0x22d3ee : primaryHex,
+          0.45 + pulse01 * 0.45
+        );
+        badgeGfx.fillCircle(dotX, dotY, 1.8);
+      }
+    });
   }
 
   /**
@@ -5066,6 +5923,7 @@ class TartarusArenaScene extends Phaser.Scene {
         if (!agentId) return;
 
         this.draggingAgentIds.add(agentId);
+        this.cleanupAgentWorkVfx(agentId);
         this.resetAgentIdleTimer(agentId);
         this.selectedId = agentId;
         this.tweens.killTweensOf(gameObject);
@@ -5147,6 +6005,7 @@ class TartarusArenaScene extends Phaser.Scene {
           if (activeTask) {
             activeTask.active = false;
           }
+          this.cleanupAgentWorkVfx(agentId);
           const taskBarGraphics = gameObject.getByName(
             'taskProgressBar'
           ) as Phaser.GameObjects.Graphics | null;
@@ -8017,6 +8876,7 @@ class TartarusArenaScene extends Phaser.Scene {
 
     if (payload.type === 'init_arena' && Array.isArray(payload.agents)) {
       this.clearAllIdleFlexes();
+      this.clearAllWorkVfx();
       this.agentContainers.forEach((c) => c.destroy());
       this.agentContainers.clear();
       this.agentDataMap.clear();
@@ -8084,6 +8944,7 @@ class TartarusArenaScene extends Phaser.Scene {
       }
     } else if (payload.type === 'arena_reset') {
       this.clearAllIdleFlexes();
+      this.clearAllWorkVfx();
       this.activeDragState = null;
       this.agentContainers.forEach((c) => c.destroy());
       this.agentContainers.clear();
@@ -8133,6 +8994,9 @@ class TartarusArenaScene extends Phaser.Scene {
   private resolveWorkExecutionState(agent: ArenaAgent): AgentState {
     const idNorm = (agent.id || '').toLowerCase();
     const stateNorm = (agent.state || '').toLowerCase();
+    if (stateNorm === 'working') {
+      return 'working';
+    }
     if (idNorm.includes('zeus') || stateNorm === 'orchestrating') {
       return 'orchestrating';
     }
@@ -8194,6 +9058,7 @@ class TartarusArenaScene extends Phaser.Scene {
       const stateChanged = prevAgent?.state !== updatedAgent.state;
       const isActiveState =
         updatedAgent.state === 'orchestrating' ||
+        updatedAgent.state === 'working' ||
         updatedAgent.state === 'coding' ||
         updatedAgent.state === 'reviewing' ||
         updatedAgent.state === 'moving';
@@ -8205,6 +9070,14 @@ class TartarusArenaScene extends Phaser.Scene {
         stateChanged
       ) {
         this.resetAgentIdleTimer(agent.id);
+      }
+
+      if (updatedAgent.state === 'idle' || updatedAgent.state === 'docks') {
+        const activeTask = this.agentTaskMap.get(agent.id);
+        if (activeTask) {
+          activeTask.active = false;
+        }
+        this.cleanupAgentWorkVfx(agent.id);
       }
 
       const existingRoleTag = container.getByName(
@@ -8225,6 +9098,7 @@ class TartarusArenaScene extends Phaser.Scene {
       this.applyAgentStateVisuals(container, updatedAgent.state);
 
       if (eventType === 'agent_spawn') {
+        playAgentSpawnSound(updatedAgent.name || updatedAgent.id);
         this.triggerActivityPing(
           targetScreenX,
           targetScreenY,
@@ -8241,9 +9115,11 @@ class TartarusArenaScene extends Phaser.Scene {
       } else if (
         eventType === 'agent_state' &&
         (updatedAgent.state === 'orchestrating' ||
+          updatedAgent.state === 'working' ||
           updatedAgent.state === 'coding' ||
           updatedAgent.state === 'reviewing')
       ) {
+        playToolTransitionSound('dispatch');
         this.triggerActivityPing(
           targetScreenX,
           targetScreenY,
@@ -8263,6 +9139,7 @@ class TartarusArenaScene extends Phaser.Scene {
       return;
     }
 
+    playAgentSpawnSound(updatedAgent.name || updatedAgent.id);
     this.triggerActivityPing(
       targetScreenX,
       targetScreenY,
@@ -8282,20 +9159,43 @@ class TartarusArenaScene extends Phaser.Scene {
       .ellipse(0, 14, 24, 9, agentColorNum, 0.28)
       .setStrokeStyle(1.5, agentColorNum, 0.85);
 
+    const workUnderGfx = this.add
+      .graphics()
+      .setName('workUnderGfx');
+
     const spriteKey = this.getTextureKeyForAgent(updatedAgent);
     const sprite = this.add
       .sprite(0, 0, spriteKey)
       .setScale(1.0)
       .setName('agentSprite');
 
-    // Minimal pixel-art progress bar positioned directly above the roleTag (y = -62)
+    const workOverGfx = this.add
+      .graphics()
+      .setName('workOverGfx');
+
+    // Live pixel-art progress bar positioned directly beneath the floating status badge (y = -58)
     const taskProgressBar = this.add
       .graphics()
       .setName('taskProgressBar');
 
+    // Floating status badge frame & live telemetry text positioned above the roleTag (y = -61 / -69)
+    const statusBadgeGfx = this.add
+      .graphics()
+      .setName('statusBadgeGfx');
+
+    const statusBadgeText = this.add
+      .text(0, -61, '● STANDBY', {
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: '8.5px',
+        fontStyle: 'bold',
+        color: '#94A3B8',
+      })
+      .setOrigin(0.5)
+      .setName('statusBadgeText');
+
     // Compact, strictly aesthetic Role and Name labels (no coordinate numbers)
     const roleTag = this.add
-      .text(0, -48, updatedAgent.role, {
+      .text(0, -46, updatedAgent.role, {
         fontFamily: '"JetBrains Mono", monospace',
         fontSize: '9px',
         color: '#94A3B8',
@@ -8306,7 +9206,7 @@ class TartarusArenaScene extends Phaser.Scene {
       .setName('roleTag');
 
     const nameTag = this.add
-      .text(0, -32, updatedAgent.name, {
+      .text(0, -31, updatedAgent.name, {
         fontFamily: '"JetBrains Mono", monospace',
         fontSize: '11px',
         color: updatedAgent.color || '#F8FAFC',
@@ -8327,8 +9227,12 @@ class TartarusArenaScene extends Phaser.Scene {
       shadow,
       statePulseRing,
       colorPedestal,
+      workUnderGfx,
       sprite,
+      workOverGfx,
       taskProgressBar,
+      statusBadgeGfx,
+      statusBadgeText,
       roleTag,
       nameTag,
     ]);
@@ -8364,6 +9268,7 @@ class TartarusArenaScene extends Phaser.Scene {
     );
     if (
       updatedAgent.state === 'orchestrating' ||
+      updatedAgent.state === 'working' ||
       updatedAgent.state === 'coding' ||
       updatedAgent.state === 'reviewing'
     ) {

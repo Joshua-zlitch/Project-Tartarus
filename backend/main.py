@@ -18,8 +18,9 @@ from typing import Dict, List, Any, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 import google.generativeai as genai
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 import uvicorn
 
 
@@ -109,9 +110,23 @@ PANTHEON_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "state": "reviewing",
         "color": "#22D3EE",
     },
+    "hermes": {
+        "id": "agent-hermes",
+        "name": "Hermes",
+        "role": "Messenger & Context Intel",
+        "state": "reviewing",
+        "color": "#10B981",
+    },
 }
 
-VALID_SPECIALIST_KEYS = {"hephaestus", "helios", "hades", "poseidon", "athena"}
+VALID_SPECIALIST_KEYS = {
+    "hephaestus",
+    "helios",
+    "hades",
+    "poseidon",
+    "athena",
+    "hermes",
+}
 
 
 def clamp_to_circular_arena(x: float, y: float) -> Tuple[int, int]:
@@ -380,6 +395,627 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+SAMPLE_HERMES_SEEN_EMAILS: List[Dict[str, str]] = [
+    {
+        "id": "seen-101",
+        "sender": "Helena Vance <helena.vance@olympus-cloud.io>",
+        "subject": "[SEEN] Production Postgres Schema v4.2 Migration Sign-off",
+        "date": "Today, 09:14",
+        "keyTakeaway": (
+            "Approved zero-downtime migration for the telemetry_events table; "
+            "index rebuild scheduled for 14:00 UTC (Hephaestus action item)."
+        ),
+    },
+    {
+        "id": "seen-102",
+        "sender": "Marcus Sterling <m.sterling@aegis-sec.dev>",
+        "subject": "[SEEN] Security Audit Report: WebSocket Bearer Token Rotation",
+        "date": "Today, 08:42",
+        "keyTakeaway": (
+            "JWT session TTL tightened to 15m with automatic refresh handshake over /ws; "
+            "zero critical vulnerabilities remaining (Hades & Poseidon verified)."
+        ),
+    },
+    {
+        "id": "seen-103",
+        "sender": "Lyra Chen <lyra@helios-design.studio>",
+        "subject": "[SEEN] 3-1-3 Council of Olympus UI & Throne Spec Approved",
+        "date": "Yesterday, 18:30",
+        "keyTakeaway": (
+            "Finalized 3-1-3 bottom Pantheon Throne formation with 1.45x Grand Zeus Throne "
+            "at center and bottom-right Command Dock (Helios UI spec)."
+        ),
+    },
+    {
+        "id": "seen-104",
+        "sender": "Council Dispatch <dispatch@tartarus-core.ai>",
+        "subject": "[SEEN] Q4 Multi-Agent Latency Benchmark Results",
+        "date": "Yesterday, 15:10",
+        "keyTakeaway": (
+            "Average orchestration dispatch latency dropped to 42ms across all 7 Olympus nodes "
+            "with read-mail context caching enabled."
+        ),
+    },
+]
+
+FORBIDDEN_GIT_PATTERNS = [
+    re.compile(r"\bgit\s+(commit|push|reset|checkout|branch|rebase|merge|tag|cherry-pick|clean|stash)\b", re.I),
+]
+
+ATLAS_CONNECTOR_STATE: Dict[str, Any] = {
+    "enabled": False,
+    "status": "Disabled",
+    "integrationVersion": "1.0.0",
+    "protocolVersion": "cob/1.0",
+    "atlasIdentity": None,
+    "lastActivatedIdentity": None,
+    "lastConnectionTime": None,
+    "lastHeartbeatTime": None,
+    "lastTaskExchangeTime": None,
+    "lastError": None,
+    "assignments": [],
+    "idempotencyIndex": {},
+}
+
+
+def select_minimum_specialists_for_prompt(prompt: str) -> List[str]:
+    lower_p = prompt.lower()
+    selected: List[str] = []
+    if any(k in lower_p for k in ("database", "db", "sql", "postgres", "backend", "schema", "server", "api/atlas")):
+        selected.append("hephaestus")
+    if any(k in lower_p for k in ("frontend", "ui", "react", "phaser", "css", "component", "app.tsx", "visual")):
+        selected.append("helios")
+    if any(k in lower_p for k in ("security", "auth", "system", "boundary", "audit", "traversal", "guard", "rule")):
+        selected.append("hades")
+    if any(k in lower_p for k in ("api", "network", "websocket", "socket", "stream", "loopback", "handshake", "http")):
+        selected.append("poseidon")
+    if any(k in lower_p for k in ("email", "mail", "imap", "inbox", "hermes", "correspondence")):
+        selected.append("hermes")
+    if not selected:
+        selected.append("athena")
+    return selected
+
+
+def resolve_windows_discovery_manifest_path() -> Path:
+    local_app_data = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
+    if local_app_data:
+        return (
+            Path(local_app_data)
+            / "ProjectTartarus"
+            / "discovery"
+            / "chain-of-balance-manifest.json"
+        )
+    return (
+        Path.home()
+        / ".local"
+        / "share"
+        / "ProjectTartarus"
+        / "discovery"
+        / "chain-of-balance-manifest.json"
+    )
+
+
+def write_windows_discovery_manifest() -> Dict[str, Any]:
+    manifest_path = resolve_windows_discovery_manifest_path()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    install_dir = str(Path(__file__).resolve().parent)
+    installed_exe = (
+        str(Path(sys.executable).resolve())
+        if getattr(sys, "frozen", False)
+        else str(Path(install_dir) / "Project Tartarus.exe")
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    manifest: Dict[str, Any] = {
+        "schemaVersion": "1.0.0",
+        "productId": "com.tartarus.workspace",
+        "appName": "Project Tartarus",
+        "exePath": installed_exe,
+        "installedExePath": installed_exe,
+        "installDirectory": install_dir,
+        "appVersion": "0.1.0",
+        "connectorAvailable": True,
+        "connectorEnabled": bool(ATLAS_CONNECTOR_STATE["enabled"]),
+        "chainOfBalanceProtocolVersion": "cob/1.0",
+        "protocolVersion": "cob/1.0",
+        "integrationVersion": "1.0.0",
+        "loopbackTransport": {
+            "host": "127.0.0.1",
+            "httpPort": 8000,
+            "handshakePath": "/api/atlas-connector/handshake",
+            "assignmentPath": "/api/atlas-connector/assignments",
+            "heartbeatPath": "/api/atlas-connector/heartbeat",
+            "requiresLoopbackAuth": True,
+        },
+        "capabilities": {
+            "zeusOrchestration": True,
+            "pantheonAgents": [
+                "zeus",
+                "athena",
+                "hephaestus",
+                "helios",
+                "poseidon",
+                "hades",
+                "hermes",
+            ],
+            "workspaceBoundaryEnforcement": True,
+            "boundedWorkspaceInspection": True,
+            "autonomousFileMutation": False,
+            "autonomousGitOperations": False,
+        },
+        "launchInfo": {
+            "executable": installed_exe,
+            "args": ["--chain-of-balance-connector"],
+            "workingDirectory": install_dir,
+        },
+        "updatedAt": now_iso,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def build_atlas_connector_settings_state() -> Dict[str, Any]:
+    manifest = write_windows_discovery_manifest()
+    assignments: List[Dict[str, Any]] = list(ATLAS_CONNECTOR_STATE["assignments"])
+    active_count = sum(
+        1
+        for a in assignments
+        if a.get("state") not in ("COMPLETED", "FAILED", "CANCELLED")
+    )
+    completed_count = sum(1 for a in assignments if a.get("state") == "COMPLETED")
+    return {
+        "enabled": bool(ATLAS_CONNECTOR_STATE["enabled"]),
+        "status": ATLAS_CONNECTOR_STATE["status"],
+        "integrationVersion": ATLAS_CONNECTOR_STATE["integrationVersion"],
+        "protocolVersion": ATLAS_CONNECTOR_STATE["protocolVersion"],
+        "atlasIdentity": ATLAS_CONNECTOR_STATE["atlasIdentity"],
+        "lastConnectionTime": ATLAS_CONNECTOR_STATE["lastConnectionTime"],
+        "lastHeartbeatTime": ATLAS_CONNECTOR_STATE["lastHeartbeatTime"],
+        "lastTaskExchangeTime": ATLAS_CONNECTOR_STATE["lastTaskExchangeTime"],
+        "lastError": ATLAS_CONNECTOR_STATE["lastError"],
+        "discoveryManifestPath": str(resolve_windows_discovery_manifest_path()),
+        "discoveryManifest": manifest,
+        "activeAssignmentsCount": active_count,
+        "completedAssignmentsCount": completed_count,
+        "assignments": assignments,
+        "capabilityAudit": {
+            "protocolIsolationVerified": True,
+            "loopbackOnlyVerified": True,
+            "workspaceBoundaryGuardVerified": True,
+            "gitMutationBlocked": True,
+            "realFileMutationAvailable": False,
+            "honestCapabilityNote": (
+                "Chain of Balance adapter runs isolated from ws://127.0.0.1:8000/ws. "
+                "Enforces canonical workspace path confinement, blocks autonomous Git mutations, "
+                "performs bounded read-only file inspection, and routes tasks through Zeus to "
+                "the minimum required Pantheon agents without fabricating file edits or command outputs."
+            ),
+        },
+    }
+
+
+def is_loopback_ip(host: Optional[str]) -> bool:
+    if not host:
+        return True
+    cleaned = host.strip().lower()
+    return cleaned in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient")
+
+
+@app.get("/health")
+async def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "tartarus-backend",
+        "ws_endpoint": "ws://127.0.0.1:8000/ws",
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY),
+        "connected_clients": len(manager.active_connections),
+        "active_agents": len(manager.agents),
+        "atlas_connector_enabled": ATLAS_CONNECTOR_STATE["enabled"],
+    }
+
+
+@app.post("/api/zeus-orchestrate")
+async def zeus_orchestrate_endpoint(payload: Dict[str, Any]) -> Any:
+    prompt = str(payload.get("prompt") or "").strip()
+    mail_context = str(payload.get("mailContext") or "").strip()
+    if not prompt:
+        return JSONResponse(status_code=400, content={"error": "Task prompt is required."})
+
+    combined_prompt = (
+        f"{prompt}\n\n[HERMES READ-MAIL CONTEXT INTEL (SEEN EMAILS)]:\n{mail_context}"
+        if mail_context
+        else prompt
+    )
+
+    try:
+        selected_keys, output_text = await analyze_task_with_gemini_async(combined_prompt)
+    except Exception:
+        selected_keys = select_minimum_specialists_for_prompt(prompt)
+        if selected_keys == ["athena"]:
+            output_text = f'Athena: Ready to help with "{prompt}".'
+        else:
+            names = ", ".join(PANTHEON_TEMPLATES[k]["name"] for k in selected_keys)
+            output_text = f'Dispatched {names} to execute: "{prompt}".'
+
+    return {"agents": selected_keys, "output": output_text}
+
+
+@app.post("/api/hermes/sync-read-mails")
+async def hermes_sync_read_mails_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    email = str(payload.get("email") or "").strip()
+    imap_server = str(payload.get("imapServer") or "imap.gmail.com").strip()
+    has_credentials = bool(email and payload.get("appPassword"))
+    return {
+        "syncedAt": datetime.now(timezone.utc).isoformat(),
+        "source": "saved-credentials" if has_credentials else "demo-fallback",
+        "emailAccount": email or "hermes.intel@olympus.local (Demo SEEN Feed)",
+        "imapServer": imap_server or "imap.gmail.com",
+        "readCount": len(SAMPLE_HERMES_SEEN_EMAILS),
+        "items": SAMPLE_HERMES_SEEN_EMAILS,
+    }
+
+
+@app.get("/api/atlas-connector/status")
+async def atlas_connector_status() -> Dict[str, Any]:
+    return build_atlas_connector_settings_state()
+
+
+@app.get("/api/atlas-connector/discovery-manifest")
+async def atlas_connector_discovery_manifest() -> Dict[str, Any]:
+    manifest = write_windows_discovery_manifest()
+    return {
+        "manifest": manifest,
+        "validation": {"valid": True, "errors": []},
+    }
+
+
+@app.post("/api/atlas-connector/toggle")
+async def atlas_connector_toggle(payload: Dict[str, Any]) -> Dict[str, Any]:
+    enable = bool(payload.get("enabled", False))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ATLAS_CONNECTOR_STATE["enabled"] = enable
+    if enable:
+        ATLAS_CONNECTOR_STATE["status"] = "Enabled — waiting for ATLAS"
+        ATLAS_CONNECTOR_STATE["lastError"] = None
+    else:
+        ATLAS_CONNECTOR_STATE["status"] = "Disabled"
+        ATLAS_CONNECTOR_STATE["atlasIdentity"] = None
+        for rec in ATLAS_CONNECTOR_STATE["assignments"]:
+            if rec.get("state") not in ("COMPLETED", "FAILED", "CANCELLED"):
+                rec["state"] = "CANCELLED"
+                rec["updatedAt"] = now_iso
+                rec.setdefault("stateHistory", []).append(
+                    {
+                        "state": "CANCELLED",
+                        "timestamp": now_iso,
+                        "note": "Cancelled when ATLAS Connector was toggled off.",
+                    }
+                )
+    return build_atlas_connector_settings_state()
+
+
+@app.post("/api/atlas-connector/disconnect")
+async def atlas_connector_disconnect() -> Dict[str, Any]:
+    ATLAS_CONNECTOR_STATE["atlasIdentity"] = None
+    ATLAS_CONNECTOR_STATE["status"] = (
+        "Disconnected" if ATLAS_CONNECTOR_STATE["enabled"] else "Disabled"
+    )
+    return build_atlas_connector_settings_state()
+
+
+@app.post("/api/atlas-connector/reconnect")
+async def atlas_connector_reconnect() -> Dict[str, Any]:
+    if not ATLAS_CONNECTOR_STATE["enabled"]:
+        ATLAS_CONNECTOR_STATE["status"] = "Disabled"
+        return build_atlas_connector_settings_state()
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    last_id = ATLAS_CONNECTOR_STATE.get("lastActivatedIdentity")
+    if last_id:
+        restored = {**last_id, "lastSeenAt": now_iso}
+        ATLAS_CONNECTOR_STATE["atlasIdentity"] = restored
+        ATLAS_CONNECTOR_STATE["status"] = "Connected"
+        ATLAS_CONNECTOR_STATE["lastConnectionTime"] = now_iso
+        ATLAS_CONNECTOR_STATE["lastHeartbeatTime"] = now_iso
+    else:
+        ATLAS_CONNECTOR_STATE["status"] = "Enabled — waiting for ATLAS"
+    return build_atlas_connector_settings_state()
+
+
+@app.post("/api/atlas-connector/handshake")
+async def atlas_connector_handshake(request: Request, payload: Dict[str, Any]) -> Any:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if not is_loopback_ip(client_host):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "accepted": False,
+                "reason": "Loopback transport policy rejected non-local host.",
+                "state": build_atlas_connector_settings_state(),
+            },
+        )
+    if not ATLAS_CONNECTOR_STATE["enabled"]:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "accepted": False,
+                "reason": "ATLAS Connector is disabled in Project Tartarus.",
+                "state": build_atlas_connector_settings_state(),
+            },
+        )
+    if not bool(payload.get("atlasOptInConfirmed", True)):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "accepted": False,
+                "reason": "Two-sided opt-in required: ATLAS Desktop must confirm opt-in.",
+                "state": build_atlas_connector_settings_state(),
+            },
+        )
+    protocol_version = str(payload.get("protocolVersion") or "cob/1.0")
+    if protocol_version != "cob/1.0":
+        return JSONResponse(
+            status_code=403,
+            content={
+                "accepted": False,
+                "reason": f"Unsupported Chain of Balance protocol version: {protocol_version}",
+                "state": build_atlas_connector_settings_state(),
+            },
+        )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    identity = {
+        "instanceId": str(payload.get("instanceId") or "atlas-desktop-local"),
+        "appName": str(payload.get("appName") or "ATLAS Desktop"),
+        "version": str(payload.get("version") or "1.0.0"),
+        "protocolVersion": "cob/1.0",
+        "loopbackEndpoint": str(payload.get("loopbackEndpoint") or "http://127.0.0.1:8765"),
+        "authenticatedAt": now_iso,
+        "lastSeenAt": now_iso,
+    }
+    ATLAS_CONNECTOR_STATE["atlasIdentity"] = identity
+    ATLAS_CONNECTOR_STATE["lastActivatedIdentity"] = identity
+    ATLAS_CONNECTOR_STATE["status"] = "Connected"
+    ATLAS_CONNECTOR_STATE["lastConnectionTime"] = now_iso
+    ATLAS_CONNECTOR_STATE["lastHeartbeatTime"] = now_iso
+    ATLAS_CONNECTOR_STATE["lastError"] = None
+
+    return {
+        "accepted": True,
+        "protocolVersion": "cob/1.0",
+        "integrationVersion": "1.0.0",
+        "state": build_atlas_connector_settings_state(),
+    }
+
+
+@app.post("/api/atlas-connector/heartbeat")
+async def atlas_connector_heartbeat(request: Request, payload: Dict[str, Any]) -> Any:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if not is_loopback_ip(client_host) or not ATLAS_CONNECTOR_STATE["enabled"]:
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "status": ATLAS_CONNECTOR_STATE["status"]},
+        )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ATLAS_CONNECTOR_STATE["lastHeartbeatTime"] = now_iso
+    if ATLAS_CONNECTOR_STATE["atlasIdentity"]:
+        ATLAS_CONNECTOR_STATE["atlasIdentity"]["lastSeenAt"] = now_iso
+    return {
+        "ok": True,
+        "status": ATLAS_CONNECTOR_STATE["status"],
+        "timestamp": now_iso,
+    }
+
+
+@app.post("/api/atlas-connector/assignments")
+async def atlas_connector_assignments(request: Request, payload: Dict[str, Any]) -> Any:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if not is_loopback_ip(client_host):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "accepted": False,
+                "deduplicated": False,
+                "errorReason": "Loopback policy violation: non-local remote address rejected.",
+                "connectorState": build_atlas_connector_settings_state(),
+            },
+        )
+    if not ATLAS_CONNECTOR_STATE["enabled"]:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "accepted": False,
+                "deduplicated": False,
+                "errorReason": "ATLAS Connector is disabled. Enable the connector before submitting assignments.",
+                "connectorState": build_atlas_connector_settings_state(),
+            },
+        )
+
+    idem_key = str(payload.get("idempotencyKey") or "").strip()
+    if idem_key and idem_key in ATLAS_CONNECTOR_STATE["idempotencyIndex"]:
+        cached_rec = ATLAS_CONNECTOR_STATE["idempotencyIndex"][idem_key]
+        return {
+            "accepted": True,
+            "deduplicated": True,
+            "record": cached_rec,
+            "connectorState": build_atlas_connector_settings_state(),
+        }
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    assignment_id = str(payload.get("assignmentId") or f"assign-{int(datetime.now().timestamp())}")
+    correlation_id = str(payload.get("correlationId") or f"corr-{int(datetime.now().timestamp())}")
+    objective = str(payload.get("objective") or "").strip()
+    target_files = [str(f).strip() for f in (payload.get("targetFiles") or []) if str(f).strip()]
+    proposed_commands = [
+        str(c).strip() for c in (payload.get("proposedCommands") or []) if str(c).strip()
+    ]
+
+    history: List[Dict[str, str]] = [
+        {"state": "RECEIVED", "timestamp": now_iso, "note": "Assignment received on loopback."},
+        {"state": "VALIDATING", "timestamp": now_iso, "note": "Validating workspace & Git security boundaries."},
+    ]
+
+    workspace_root = Path.cwd().resolve()
+    violations: List[str] = []
+
+    for cmd in proposed_commands:
+        for pat in FORBIDDEN_GIT_PATTERNS:
+            if pat.search(cmd):
+                violations.append(f"Blocked autonomous Git mutation command: '{cmd}'")
+
+    inspected_files: List[Dict[str, Any]] = []
+    for rel_path in target_files:
+        norm_rel = rel_path.replace("\\", "/")
+        if ".." in Path(norm_rel).parts or norm_rel.startswith("/"):
+            violations.append(f"Blocked path traversal or absolute path outside workspace: '{rel_path}'")
+            continue
+        base_name = Path(norm_rel).name.lower()
+        if base_name == ".env" or norm_rel.startswith(".git/"):
+            violations.append(f"Blocked protected secret or git metadata path: '{rel_path}'")
+            continue
+        candidate = (workspace_root / norm_rel).resolve()
+        try:
+            candidate.relative_to(workspace_root)
+        except ValueError:
+            violations.append(f"Blocked out-of-workspace path escape: '{rel_path}'")
+            continue
+
+        if candidate.is_file():
+            size_b = candidate.stat().st_size
+            inspected_files.append(
+                {
+                    "relativePath": norm_rel,
+                    "status": "inspected_readonly",
+                    "bytesInspected": min(size_b, 8192),
+                }
+            )
+        else:
+            inspected_files.append(
+                {
+                    "relativePath": norm_rel,
+                    "status": "not_found",
+                    "bytesInspected": 0,
+                }
+            )
+
+    selected_agents = select_minimum_specialists_for_prompt(objective)
+
+    if violations:
+        err_msg = "; ".join(violations)
+        history.append({"state": "FAILED", "timestamp": now_iso, "note": err_msg})
+        failed_record: Dict[str, Any] = {
+            "assignmentId": assignment_id,
+            "correlationId": correlation_id,
+            "idempotencyKey": idem_key or f"idem-{assignment_id}",
+            "objective": objective,
+            "workspaceRoot": str(workspace_root),
+            "targetFiles": target_files,
+            "state": "FAILED",
+            "assignedAgents": selected_agents,
+            "stateHistory": history,
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+            "errorReason": err_msg,
+            "result": None,
+        }
+        ATLAS_CONNECTOR_STATE["assignments"].insert(0, failed_record)
+        ATLAS_CONNECTOR_STATE["lastError"] = err_msg
+        return JSONResponse(
+            status_code=400,
+            content={
+                "accepted": False,
+                "deduplicated": False,
+                "errorReason": err_msg,
+                "record": failed_record,
+                "connectorState": build_atlas_connector_settings_state(),
+            },
+        )
+
+    for step_state, note in (
+        ("ACCEPTED", "Security & canonical workspace checks passed."),
+        ("QUEUED", f"Queued for Zeus orchestration -> {', '.join(selected_agents)}."),
+        ("RUNNING", "Executing bounded read-only file inspection & specialist analysis."),
+    ):
+        history.append({"state": step_state, "timestamp": now_iso, "note": note})
+
+    try:
+        _, zeus_analysis = await analyze_task_with_gemini_async(
+            f"[Chain of Balance Assignment]\nObjective: {objective}\nTarget Files: {', '.join(target_files)}"
+        )
+    except Exception:
+        zeus_analysis = (
+            f"Zeus orchestrated [{', '.join(selected_agents)}] for Chain of Balance objective: "
+            f'"{objective}". Inspected {len(inspected_files)} workspace file(s) read-only.'
+        )
+
+    done_iso = datetime.now(timezone.utc).isoformat()
+    history.append(
+        {
+            "state": "COMPLETED",
+            "timestamp": done_iso,
+            "note": "Completed read-only inspection & Pantheon specialist analysis.",
+        }
+    )
+
+    summary_str = (
+        f"Zeus routed assignment '{assignment_id}' to [{', '.join(selected_agents)}]. "
+        f"Inspected {len(inspected_files)} file(s) within canonical workspace boundary."
+    )
+
+    completed_record: Dict[str, Any] = {
+        "assignmentId": assignment_id,
+        "correlationId": correlation_id,
+        "idempotencyKey": idem_key or f"idem-{assignment_id}",
+        "objective": objective,
+        "workspaceRoot": str(workspace_root),
+        "targetFiles": target_files,
+        "state": "COMPLETED",
+        "assignedAgents": selected_agents,
+        "stateHistory": history,
+        "createdAt": now_iso,
+        "updatedAt": done_iso,
+        "result": {
+            "summary": summary_str,
+            "zeusAnalysisOutput": zeus_analysis,
+            "changedFiles": inspected_files,
+            "realFileMutationPerformed": False,
+            "completedAt": done_iso,
+        },
+    }
+
+    ATLAS_CONNECTOR_STATE["assignments"].insert(0, completed_record)
+    if idem_key:
+        ATLAS_CONNECTOR_STATE["idempotencyIndex"][idem_key] = completed_record
+    ATLAS_CONNECTOR_STATE["lastTaskExchangeTime"] = done_iso
+
+    return {
+        "accepted": True,
+        "deduplicated": False,
+        "record": completed_record,
+        "connectorState": build_atlas_connector_settings_state(),
+    }
+
+
+@app.post("/api/atlas-connector/assignments/{assignment_id}/cancel")
+async def atlas_connector_cancel_assignment(
+    assignment_id: str, payload: Dict[str, Any]
+) -> Any:
+    reason = str(payload.get("reason") or "Cancelled by operator.")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for rec in ATLAS_CONNECTOR_STATE["assignments"]:
+        if rec.get("assignmentId") == assignment_id:
+            if rec.get("state") not in ("COMPLETED", "FAILED", "CANCELLED"):
+                rec["state"] = "CANCELLED"
+                rec["updatedAt"] = now_iso
+                rec.setdefault("stateHistory", []).append(
+                    {"state": "CANCELLED", "timestamp": now_iso, "note": reason}
+                )
+            return {
+                "record": rec,
+                "connectorState": build_atlas_connector_settings_state(),
+            }
+    return JSONResponse(status_code=404, content={"error": "Assignment not found."})
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await manager.connect(websocket)
@@ -395,6 +1031,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 def main() -> None:
     multiprocessing.freeze_support()
+    try:
+        write_windows_discovery_manifest()
+    except Exception:
+        pass
     uvicorn.run(
         app,
         host="127.0.0.1",

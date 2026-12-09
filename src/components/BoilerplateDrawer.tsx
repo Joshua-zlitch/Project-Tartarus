@@ -7,17 +7,26 @@ import {
   FileCode2,
   Cpu,
   Download,
+  Shield,
 } from 'lucide-react';
 import {
   TERMINAL_COMMANDS,
   BOILERPLATE_FILES,
 } from '../data/boilerplateData';
+import { AtlasConnectorPanel } from './AtlasConnectorPanel';
+
+export type DrawerSection = 'commands' | 'code' | 'architecture' | 'atlas';
 
 interface BoilerplateDrawerProps {
   isOpen: boolean;
   onClose: () => void;
-  activeSection: 'commands' | 'code' | 'architecture';
-  onSectionChange: (section: 'commands' | 'code' | 'architecture') => void;
+  activeSection: DrawerSection;
+  onSectionChange: (section: DrawerSection) => void;
+  onZeusArenaDispatch?: (
+    objective: string,
+    assignedAgents: string[],
+    summary: string
+  ) => void;
 }
 
 export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
@@ -25,6 +34,7 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
   onClose,
   activeSection,
   onSectionChange,
+  onZeusArenaDispatch,
 }) => {
   const [selectedFileId, setSelectedFileId] = useState<string>('app-jsx');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -64,10 +74,10 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#1E293B] bg-[#111827]">
           <div>
             <h2 className="text-lg font-semibold text-slate-100 font-display">
-              Project Tartarus — Boilerplate & Desktop Build Guide
+              Project Tartarus — Configuration, Boilerplate &amp; ATLAS Connector
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              React + Vite + Tauri v2 (.exe) · Phaser.js Circular Arena · Python FastAPI + Uvicorn + PyInstaller Sidecar
+              React + Vite + Tauri v2 (.exe) · Phaser.js Circular Arena · Chain of Balance Bridge (Disabled by Default)
             </p>
           </div>
           <button
@@ -80,7 +90,7 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
         </div>
 
         {/* Drawer Segmented Navigation */}
-        <div className="flex items-center justify-between px-6 py-3 border-b border-[#1E293B] bg-[#0B0F17]">
+        <div className="flex items-center justify-between px-6 py-3 border-b border-[#1E293B] bg-[#0B0F17] overflow-x-auto">
           <div className="flex items-center gap-1 p-1 bg-[#111827] border border-[#1E293B] rounded-lg">
             <button
               onClick={() => onSectionChange('commands')}
@@ -91,7 +101,7 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
               }`}
             >
               <Terminal className="w-3.5 h-3.5" />
-              <span>01. Terminal Setup Commands</span>
+              <span>01. Terminal Setup</span>
             </button>
             <button
               onClick={() => onSectionChange('code')}
@@ -102,7 +112,7 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
               }`}
             >
               <FileCode2 className="w-3.5 h-3.5" />
-              <span>02. Starting Source Code (main.jsx, App.jsx, main.py)</span>
+              <span>02. Source Code</span>
             </button>
             <button
               onClick={() => onSectionChange('architecture')}
@@ -113,7 +123,19 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>03. PyInstaller & Tauri Sidecar Pipeline</span>
+              <span>03. PyInstaller &amp; Tauri Sidecar</span>
+            </button>
+            <button
+              data-testid="drawer-tab-atlas-connector"
+              onClick={() => onSectionChange('atlas')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeSection === 'atlas'
+                  ? 'bg-amber-500 text-slate-950 font-semibold'
+                  : 'text-slate-300 hover:text-slate-100'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>04. ATLAS Connector</span>
             </button>
           </div>
         </div>
@@ -320,6 +342,10 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {activeSection === 'atlas' && (
+            <AtlasConnectorPanel onZeusArenaDispatch={onZeusArenaDispatch} />
           )}
         </div>
       </div>

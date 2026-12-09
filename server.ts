@@ -2,6 +2,11 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
+import { AtlasConnectorEngine } from './src/utils/atlasConnectorEngine';
+import {
+  ChainOfBalanceAssignmentRequest,
+  PantheonAgentRoleKey,
+} from './src/types/atlasConnector';
 
 const ZEUS_SYSTEM_INSTRUCTION =
   'You are Zeus, orchestrator of the Pantheon AI workspace. Analyze the user prompt (and any attached Hermes Read-Mail Context Intel) and return a strict JSON object with two keys: "agents" (an array of required agent role keys chosen from: hephaestus [database/backend], helios [frontend], hades [systems/security], poseidon [API/network], athena [conversational/chat], hermes [email/inbox/read-mail context intel]) and "output" (a string). If the user prompt asks about emails, inbox, messages, or correspondence, include "hermes" in "agents". If the user prompt is conversational, general knowledge, a greeting, or non-technical, set "agents" to ["athena"] (or ["hermes", "athena"] if mail context is referenced) and set "output" to a helpful, direct response incorporating any relevant Hermes read-mail context. If the prompt is technical, select the matching technical agents and set "output" to a concise technical execution status update referencing any relevant read-mail context.';
@@ -170,6 +175,152 @@ async function startServer() {
       items: sampleSeenEmails,
     });
   });
+
+  // =========================================================================
+  // ATLAS CONNECTOR — Chain of Balance Isolated Loopback Adapter (/api/atlas-connector/*)
+  // Strictly isolated from internal Pantheon arena WebSocket events (ws://127.0.0.1:8000/ws).
+  // =========================================================================
+  const atlasConnector = new AtlasConnectorEngine({
+    httpPort: PORT,
+    appVersion: '0.1.0',
+  });
+
+  app.get('/api/atlas-connector/status', (_req, res) => {
+    res.json(atlasConnector.getSettingsState());
+  });
+
+  app.get('/api/atlas-connector/discovery-manifest', (_req, res) => {
+    const manifest = atlasConnector.syncDiscoveryManifestToDisk();
+    const validation = atlasConnector.validateDiscoveryManifest(manifest);
+    res.json({
+      manifest,
+      validation,
+    });
+  });
+
+  app.post('/api/atlas-connector/toggle', (req, res) => {
+    const nextEnabled = Boolean(req.body?.enabled);
+    const state = nextEnabled
+      ? atlasConnector.enableConnector()
+      : atlasConnector.disableConnector('cancel_active');
+    res.json(state);
+  });
+
+  app.post('/api/atlas-connector/disconnect', (_req, res) => {
+    res.json(atlasConnector.disconnectSession());
+  });
+
+  app.post('/api/atlas-connector/reconnect', (_req, res) => {
+    res.json(atlasConnector.reconnectSession());
+  });
+
+  app.post('/api/atlas-connector/handshake', (req, res) => {
+    const remoteIp =
+      req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const result = atlasConnector.handleAtlasHandshake({
+      remoteAddress: remoteIp === '::ffff:127.0.0.1' ? '127.0.0.1' : remoteIp,
+      instanceId: String(req.body?.instanceId || 'atlas-desktop-local'),
+      appName: String(req.body?.appName || 'ATLAS Desktop'),
+      version: String(req.body?.version || '1.0.0'),
+      protocolVersion: String(req.body?.protocolVersion || 'cob/1.0'),
+      loopbackEndpoint: String(
+        req.body?.loopbackEndpoint || 'http://127.0.0.1:8765'
+      ),
+      atlasOptInConfirmed: Boolean(
+        req.body?.atlasOptInConfirmed ?? true
+      ),
+    });
+
+    if (!result.accepted) {
+      res.status(403).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/atlas-connector/heartbeat', (req, res) => {
+    const remoteIp =
+      req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const hb = atlasConnector.handleHeartbeat({
+      remoteAddress: remoteIp === '::ffff:127.0.0.1' ? '127.0.0.1' : remoteIp,
+      instanceId: String(req.body?.instanceId || 'atlas-desktop-local'),
+    });
+    res.status(hb.ok ? 200 : 403).json(hb);
+  });
+
+  app.post('/api/atlas-connector/assignments', async (req, res) => {
+    const remoteIp =
+      req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const assignmentReq: ChainOfBalanceAssignmentRequest = {
+      assignmentId: String(
+        req.body?.assignmentId || `cob-assign-${Date.now()}`
+      ),
+      correlationId: String(
+        req.body?.correlationId || `cob-corr-${Date.now()}`
+      ),
+      idempotencyKey: String(req.body?.idempotencyKey || ''),
+      protocolVersion: String(req.body?.protocolVersion || 'cob/1.0'),
+      atlasInstanceId: String(
+        req.body?.atlasInstanceId || 'atlas-desktop-local'
+      ),
+      workspaceRoot: String(req.body?.workspaceRoot || process.cwd()),
+      objective: String(req.body?.objective || ''),
+      targetFiles: Array.isArray(req.body?.targetFiles)
+        ? req.body.targetFiles.map(String)
+        : [],
+      proposedCommands: Array.isArray(req.body?.proposedCommands)
+        ? req.body.proposedCommands.map(String)
+        : [],
+      constraints: req.body?.constraints || {},
+      timestamp: String(req.body?.timestamp || new Date().toISOString()),
+    };
+
+    const zeusAnalyzer = async (
+      objective: string,
+      selectedAgents: PantheonAgentRoleKey[]
+    ): Promise<string> => {
+      try {
+        const ai = getAiClient();
+        const resp = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: `[Chain of Balance Assignment via ATLAS Connector]\nObjective: ${objective}\nSelected Pantheon Specialists: ${selectedAgents.join(', ')}\nProvide a concise technical implementation & verification summary.`,
+        });
+        return (resp.text || '').trim();
+      } catch {
+        return `Zeus orchestrated [${selectedAgents.join(', ')}] for Chain of Balance objective: "${objective}".`;
+      }
+    };
+
+    const outcome = await atlasConnector.submitAssignment(
+      assignmentReq,
+      remoteIp === '::ffff:127.0.0.1' ? '127.0.0.1' : remoteIp,
+      zeusAnalyzer
+    );
+
+    res.status(outcome.accepted ? 200 : 400).json({
+      ...outcome,
+      connectorState: atlasConnector.getSettingsState(),
+    });
+  });
+
+  app.post(
+    '/api/atlas-connector/assignments/:assignmentId/cancel',
+    (req, res) => {
+      const assignmentId = String(req.params.assignmentId || '');
+      const record = atlasConnector.cancelAssignment(
+        assignmentId,
+        String(req.body?.reason || 'Cancelled by operator.')
+      );
+      if (!record) {
+        res.status(404).json({ error: 'Assignment not found.' });
+        return;
+      }
+      res.json({
+        record,
+        connectorState: atlasConnector.getSettingsState(),
+      });
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
