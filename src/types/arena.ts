@@ -45,3 +45,30 @@ export interface TerminalLogEntry {
   text: string;
   timestamp: string;
 }
+
+export interface HermesIMAPCredentials {
+  email: string;
+  appPassword: string;
+  imapServer: string;
+  configuredAt?: string;
+}
+
+export interface ReadMailItem {
+  id: string;
+  sender: string;
+  subject: string;
+  date: string;
+  keyTakeaway: string;
+}
+
+export interface HermesMailContextSummary {
+  syncedAt: string;
+  source: 'imap-live' | 'saved-credentials' | 'demo-fallback';
+  emailAccount: string;
+  imapServer: string;
+  readCount: number;
+  items: ReadMailItem[];
+  formattedTerminalReport: string;
+  promptContextBlock: string;
+}
+

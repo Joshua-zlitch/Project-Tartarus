@@ -182,6 +182,42 @@ export const PANTHEON_ROSTER: PantheonTemplate[] = [
     defaultY: -120,
     task: 'Handling conversational & general knowledge queries',
   },
+  {
+    id: 'agent-hermes',
+    name: 'Hermes',
+    role: 'Messenger & Context Intel',
+    state: 'reviewing',
+    color: '#10B981',
+    secondaryColor: '#FCD34D',
+    colorLabel: 'Emerald-Gold',
+    keywords: [
+      'hermes',
+      'email',
+      'mail',
+      'mails',
+      'inbox',
+      'imap',
+      'gmail',
+      'unread',
+      'read mail',
+      'read mails',
+      'seen',
+      'message',
+      'messages',
+      'messenger',
+      'context',
+      'digest',
+      'newsletter',
+      'briefing',
+      'correspondence',
+      'thread',
+      'sender',
+      'subject',
+    ],
+    defaultX: -140,
+    defaultY: 42,
+    task: 'Fetching read (SEEN) emails & extracting strategic context intel',
+  },
 ];
 
 export function generateRandomArenaCoords(maxRadius = 210, minRadius = 55): {
@@ -199,7 +235,7 @@ export function generateRandomArenaCoords(maxRadius = 210, minRadius = 55): {
 /**
  * Mirrors the Python FastAPI `zeus_task` parser so local fallback
  * and live FastAPI WebSocket behave identically:
- * Technical tasks match Hephaestus/Helios/Hades/Poseidon; conversational or non-technical prompts route to Athena.
+ * Technical tasks match Hephaestus/Helios/Hades/Poseidon/Hermes; conversational or non-technical prompts route to Athena.
  */
 export function parseZeusTaskPrompt(prompt: string): PantheonTemplate[] {
   const lower = prompt.toLowerCase();

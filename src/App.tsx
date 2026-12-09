@@ -14,15 +14,21 @@ import {
   Palette,
   Search,
   X,
+  Mail,
+  KeyRound,
+  RefreshCw,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { PhaserArena, PhaserArenaHandle } from './components/PhaserArena';
 import { EventInjectorDock } from './components/EventInjectorDock';
 import { BoilerplateDrawer } from './components/BoilerplateDrawer';
+import { HermesCredentialsModal } from './components/HermesCredentialsModal';
 import {
   AgentState,
   ArenaAgent,
   ArenaWebSocketEvent,
+  HermesIMAPCredentials,
+  HermesMailContextSummary,
   TerminalLogEntry,
 } from './types/arena';
 import {
@@ -37,6 +43,12 @@ import {
   playDockSnapSound,
   playUndockSound,
 } from './utils/soundEffects';
+import {
+  loadSavedHermesCredentials,
+  saveHermesCredentials,
+  loadCachedHermesMailContext,
+  syncHermesReadMails,
+} from './utils/hermesMailService';
 
 const DEFAULT_FASTAPI_WS_URL = 'ws://127.0.0.1:8000/ws';
 const TYPEWRITER_INTERVAL_MS = 15;
@@ -363,6 +375,23 @@ export default function App() {
     'commands' | 'code' | 'architecture'
   >('commands');
 
+  // Hermes (7th Pantheon God — Messenger & Context Intel) IMAP credential & Read-Mail (SEEN) context state
+  const [hermesCredentials, setHermesCredentials] =
+    useState<HermesIMAPCredentials | null>(() => loadSavedHermesCredentials());
+  const [hermesMailContext, setHermesMailContext] =
+    useState<HermesMailContextSummary | null>(() =>
+      loadCachedHermesMailContext()
+    );
+  const [hermesModalOpen, setHermesModalOpen] = useState<boolean>(false);
+  const [isSyncingHermes, setIsSyncingHermes] = useState<boolean>(false);
+  const hermesCredentialsRef = useRef<HermesIMAPCredentials | null>(
+    hermesCredentials
+  );
+
+  useEffect(() => {
+    hermesCredentialsRef.current = hermesCredentials;
+  }, [hermesCredentials]);
+
   const dockedAgents = agents.filter((a) => a.state === 'docks');
   const dockedCount = dockedAgents.length;
 
@@ -514,6 +543,11 @@ export default function App() {
         enriched.agent
       ) {
         const incomingAgent = enriched.agent;
+        const isHermesSpawn =
+          enriched.type === 'agent_spawn' &&
+          (incomingAgent.id === 'agent-hermes' ||
+            incomingAgent.name.toLowerCase().includes('hermes'));
+
         setAgents((prev) => {
           const exists = prev.some((a) => a.id === incomingAgent.id);
           if (exists) {
@@ -524,6 +558,11 @@ export default function App() {
           return [...prev, incomingAgent];
         });
         setSelectedAgentId((prev) => prev || incomingAgent.id);
+
+        // Non-blocking popup on Hermes spawn when IMAP credentials are not saved yet
+        if (isHermesSpawn && !hermesCredentialsRef.current) {
+          setHermesModalOpen(true);
+        }
       } else if (enriched.type === 'arena_reset') {
         pendingTerminalTimersRef.current.forEach((timerId) =>
           window.clearTimeout(timerId)
@@ -537,6 +576,91 @@ export default function App() {
     },
     []
   );
+
+  // Execute Hermes Read-Mail (SEEN) context extraction and post summary into the Output Terminal under Hermes
+  const executeHermesReadMailSync = useCallback(
+    async (overrideCreds?: HermesIMAPCredentials | null) => {
+      setIsSyncingHermes(true);
+      try {
+        const summary = await syncHermesReadMails(
+          overrideCreds !== undefined ? overrideCreds : hermesCredentialsRef.current
+        );
+        setHermesMailContext(summary);
+
+        const hermesTemplate = PANTHEON_ROSTER.find(
+          (p) => p.id === 'agent-hermes'
+        )!;
+
+        routeServerEventToPhaser({
+          type: 'task_output',
+          agentId: hermesTemplate.id,
+          agentName: hermesTemplate.name,
+          role: hermesTemplate.role,
+          color: hermesTemplate.color,
+          output: summary.formattedTerminalReport,
+          timestamp: new Date().toISOString(),
+          source: 'injector',
+        });
+
+        return summary;
+      } finally {
+        setIsSyncingHermes(false);
+      }
+    },
+    [routeServerEventToPhaser]
+  );
+
+  const handleSaveAndFetchHermesCredentials = useCallback(
+    async (creds: HermesIMAPCredentials) => {
+      const saved = saveHermesCredentials(creds);
+      setHermesCredentials(saved);
+      hermesCredentialsRef.current = saved;
+      setHermesModalOpen(false);
+      await executeHermesReadMailSync(saved);
+    },
+    [executeHermesReadMailSync]
+  );
+
+  const handleSkipHermesModal = useCallback(async () => {
+    setHermesModalOpen(false);
+    // If Hermes is active on the arena and no context has been extracted yet, run a clean demo fallback sync
+    if (!hermesMailContext) {
+      await executeHermesReadMailSync(null);
+    }
+  }, [hermesMailContext, executeHermesReadMailSync]);
+
+  // Quick Summon Hermes button handler: spawns Hermes onto the arena and either opens credential modal or runs read-mail sync
+  const handleSpawnHermes = useCallback(async () => {
+    const hermesTemplate = PANTHEON_ROSTER.find(
+      (p) => p.id === 'agent-hermes'
+    )!;
+    const existingHermes = agents.find((a) => a.id === 'agent-hermes');
+    const coords = existingHermes
+      ? { x: existingHermes.x, y: existingHermes.y }
+      : { x: hermesTemplate.defaultX, y: hermesTemplate.defaultY };
+
+    routeServerEventToPhaser({
+      type: 'agent_spawn',
+      agent: {
+        id: hermesTemplate.id,
+        name: hermesTemplate.name,
+        role: hermesTemplate.role,
+        state: 'reviewing',
+        x: coords.x,
+        y: coords.y,
+        color: hermesTemplate.color,
+        task: 'Syncing read (SEEN) emails & extracting context intel',
+      },
+      timestamp: new Date().toISOString(),
+      source: 'injector',
+    });
+
+    if (hermesCredentialsRef.current) {
+      await executeHermesReadMailSync(hermesCredentialsRef.current);
+    } else {
+      setHermesModalOpen(true);
+    }
+  }, [agents, routeServerEventToPhaser, executeHermesReadMailSync]);
 
   // Establish live WebSocket connection to ws://127.0.0.1:8000/ws on mount
   const connectToFastApiWebSocket = useCallback(() => {
@@ -653,7 +777,7 @@ export default function App() {
     }
   }, [routeServerEventToPhaser]);
 
-  // 3. Submit Task to Zeus ('zeus_task' WebSocket event)
+  // 3. Submit Task to Zeus ('zeus_task' WebSocket event) with Hermes Read-Mail Context attached
   const handleSubmitZeusTask = useCallback(
     async (prompt: string) => {
       const cleanPrompt = prompt.trim();
@@ -679,11 +803,17 @@ export default function App() {
         source: 'injector',
       });
 
+      const activeMailContext = hermesMailContext?.promptContextBlock || '';
+      const promptWithMailContext = activeMailContext
+        ? `${cleanPrompt}\n\n[Hermes Read-Mail Context (SEEN)]:\n${activeMailContext}`
+        : cleanPrompt;
+
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
             type: 'zeus_task',
-            prompt: cleanPrompt,
+            prompt: promptWithMailContext,
+            mailContext: activeMailContext,
           })
         );
         return;
@@ -696,7 +826,10 @@ export default function App() {
         const res = await fetch('/api/zeus-orchestrate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: cleanPrompt }),
+          body: JSON.stringify({
+            prompt: cleanPrompt,
+            mailContext: activeMailContext,
+          }),
         });
         if (res.ok) {
           const data = await res.json();
@@ -715,6 +848,9 @@ export default function App() {
       }
 
       const nowIso = new Date().toISOString();
+      const hermesSelected = matchedSpecialists.some(
+        (spec) => spec.id === 'agent-hermes'
+      );
 
       // Concurrent Spawning: Dispatch all selected specialist agent_spawn events immediately
       matchedSpecialists.forEach((spec) => {
@@ -726,7 +862,12 @@ export default function App() {
             id: spec.id,
             name: spec.name,
             role: spec.role,
-            state: spec.id === 'agent-athena' || spec.id === 'agent-hades' ? 'reviewing' : 'coding',
+            state:
+              spec.id === 'agent-athena' ||
+              spec.id === 'agent-hades' ||
+              spec.id === 'agent-hermes'
+                ? 'reviewing'
+                : 'coding',
             x: spawnCoords.x,
             y: spawnCoords.y,
             color: spec.color,
@@ -737,12 +878,27 @@ export default function App() {
         });
       });
 
+      // If Hermes was spawned/dispatched by Zeus, run read-mail sync & share context into Output Terminal
+      let latestSummary = hermesMailContext;
+      if (hermesSelected) {
+        latestSummary = await executeHermesReadMailSync(
+          hermesCredentialsRef.current
+        );
+      }
+
       // Broadcast task_output WebSocket event so the Minimalist Output Terminal displays the LLM response
       const primaryAgent = matchedSpecialists[0] || PANTHEON_ROSTER[5];
+      const contextFootnote =
+        latestSummary && latestSummary.items.length > 0
+          ? `\n[Hermes Context Applied: ${latestSummary.items.length} read (SEEN) emails — latest: "${latestSummary.items[0].subject}"]`
+          : '';
+
       const fallbackOutput =
-        primaryAgent.id === 'agent-athena'
-          ? `Greetings from Athena. Regarding "${cleanPrompt}": I have analyzed your request and am ready to assist.`
-          : `Dispatched ${matchedSpecialists.map((s) => `${s.name} (${s.role})`).join(', ')} to execute: "${cleanPrompt}".`;
+        primaryAgent.id === 'agent-hermes' && latestSummary
+          ? `Hermes Caduceus Intel: Synced ${latestSummary.readCount} read (SEEN) emails for "${cleanPrompt}". Key takeaway from ${latestSummary.items[0]?.sender}: ${latestSummary.items[0]?.keyTakeaway}`
+          : primaryAgent.id === 'agent-athena'
+            ? `Greetings from Athena. Regarding "${cleanPrompt}": I have analyzed your request${latestSummary ? ' alongside Hermes read-mail context' : ''} and am ready to assist.${contextFootnote}`
+            : `Dispatched ${matchedSpecialists.map((s) => `${s.name} (${s.role})`).join(', ')} to execute: "${cleanPrompt}".${contextFootnote}`;
 
       routeServerEventToPhaser({
         type: 'task_output',
@@ -755,7 +911,12 @@ export default function App() {
         source: 'injector',
       });
     },
-    [agents, routeServerEventToPhaser]
+    [
+      agents,
+      hermesMailContext,
+      routeServerEventToPhaser,
+      executeHermesReadMailSync,
+    ]
   );
 
   // Fired on Phaser dragend: constrains position within circular arena or snaps into 'docks' state near terminal
@@ -882,14 +1043,62 @@ export default function App() {
           selectedAgentId={selectedAgentId}
         />
 
-        {/* Minimal Floating Control Panel: Initialize Zeus, Prompt Zeus, Clear Arena */}
-        <div className="absolute top-4 left-4 z-20">
+        {/* Quick Hermes Credential & Mail Sync Floating Pill when Hermes is on the arena */}
+        {agents.some((a) => a.id === 'agent-hermes') && (
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute top-3 right-4 z-20 flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-[#0B101E]/90 backdrop-blur-md px-3 py-1.5 text-xs shadow-[0_0_20px_rgba(16,185,129,0.2)]"
+          >
+            <Mail className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="font-mono text-[11px] font-semibold text-emerald-300">
+              Hermes Active
+            </span>
+            <button
+              type="button"
+              onClick={() => setHermesModalOpen(true)}
+              className="ml-1 inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 text-[10px] font-mono text-amber-300 transition-colors cursor-pointer"
+            >
+              <KeyRound className="w-3 h-3" />
+              <span>{hermesCredentials ? 'Edit IMAP' : 'Setup IMAP'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                executeHermesReadMailSync(hermesCredentialsRef.current)
+              }
+              disabled={isSyncingHermes}
+              className="inline-flex items-center gap-1 rounded border border-emerald-400/50 bg-emerald-500/20 hover:bg-emerald-500/30 px-2 py-0.5 text-[10px] font-mono text-emerald-200 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${isSyncingHermes ? 'animate-spin' : ''}`}
+              />
+              <span>Sync SEEN</span>
+            </button>
+          </div>
+        )}
+
+        {/* Bottom-Right Control Dock: Initialize Zeus, Summon Hermes, Prompt Zeus, Submit, Clear Arena */}
+        <div className="absolute bottom-4 right-4 z-20">
           <EventInjectorDock
             onInitializeZeus={handleInitializeZeus}
             onSubmitZeusTask={handleSubmitZeusTask}
             onClearArena={handleClearArena}
+            onSpawnHermes={handleSpawnHermes}
+            onOpenHermesCredentials={() => setHermesModalOpen(true)}
+            hasHermesCredentials={Boolean(hermesCredentials)}
+            hermesContextCount={hermesMailContext?.readCount || 0}
           />
         </div>
+
+        {/* Non-Blocking Hermes IMAP Credential Popup on Spawn */}
+        <HermesCredentialsModal
+          isOpen={hermesModalOpen}
+          initialCredentials={hermesCredentials}
+          isSyncing={isSyncingHermes}
+          onSaveAndFetch={handleSaveAndFetchHermesCredentials}
+          onSkipLater={handleSkipHermesModal}
+        />
 
         {/* Collapsible, Semi-Transparent Minimalist Output Terminal (`task_output` events) */}
         <section
