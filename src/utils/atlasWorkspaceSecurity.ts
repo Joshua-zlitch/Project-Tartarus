@@ -217,26 +217,37 @@ export function validateWorkspaceBoundaries(params: {
       continue;
     }
 
-    // If the file or its parent exists on disk (POSIX/local runtime), verify realpath to prevent symlink escapes
-    if (!isWinStyle && fs.existsSync(candidateResolved)) {
-      try {
-        const realCandidate = fs.realpathSync(candidateResolved);
-        if (
-          realCandidate !== canonicalRoot &&
-          !realCandidate.startsWith(rootWithSep)
-        ) {
+    // If the file or any existing ancestor directory exists on disk (POSIX/local runtime), verify realpath to prevent symlink escapes
+    if (!isWinStyle) {
+      let checkPath = candidateResolved;
+      while (
+        checkPath &&
+        checkPath !== pathImpl.dirname(checkPath) &&
+        !fs.existsSync(checkPath)
+      ) {
+        checkPath = pathImpl.dirname(checkPath);
+      }
+      if (fs.existsSync(checkPath)) {
+        try {
+          const realCheck = fs.realpathSync(checkPath);
+          if (
+            realCheck !== canonicalRoot &&
+            !realCheck.startsWith(rootWithSep)
+          ) {
+            blockedPaths.push({
+              path: rawTarget,
+              reason:
+                'Symlink target or parent directory resolves outside the assigned workspace boundary.',
+            });
+            continue;
+          }
+        } catch {
           blockedPaths.push({
             path: rawTarget,
-            reason: 'Symlink target resolves outside the assigned workspace boundary.',
+            reason: 'Unable to verify symlink canonical target.',
           });
           continue;
         }
-      } catch {
-        blockedPaths.push({
-          path: rawTarget,
-          reason: 'Unable to verify symlink canonical target.',
-        });
-        continue;
       }
     }
 

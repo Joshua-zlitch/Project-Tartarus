@@ -6,7 +6,15 @@ import { AtlasConnectorEngine } from './src/utils/atlasConnectorEngine';
 import {
   ChainOfBalanceAssignmentRequest,
   PantheonAgentRoleKey,
+  SandboxedFileEditRequest,
+  StructuredChangedFileReport,
 } from './src/types/atlasConnector';
+import {
+  getProjectWorkspaceStatus,
+  readSandboxedWorkspaceFile,
+  writeSandboxedWorkspaceFile,
+} from './src/utils/projectWorkspaceService';
+import { fetchSeenEmailsViaImap } from './src/utils/imapReadMailClient';
 
 const ZEUS_SYSTEM_INSTRUCTION =
   'You are Zeus, orchestrator of the Pantheon AI workspace. Analyze the user prompt (and any attached Hermes Read-Mail Context Intel) and return a strict JSON object with two keys: "agents" (an array of required agent role keys chosen from: hephaestus [database/backend], helios [frontend], hades [systems/security], poseidon [API/network], athena [conversational/chat], hermes [email/inbox/read-mail context intel]) and "output" (a string). If the user prompt asks about emails, inbox, messages, or correspondence, include "hermes" in "agents". If the user prompt is conversational, general knowledge, a greeting, or non-technical, set "agents" to ["athena"] (or ["hermes", "athena"] if mail context is referenced) and set "output" to a helpful, direct response incorporating any relevant Hermes read-mail context. If the prompt is technical, select the matching technical agents and set "output" to a concise technical execution status update referencing any relevant read-mail context.';
@@ -41,13 +49,91 @@ async function startServer() {
 
   app.use(express.json());
 
-  // Ultra-fast server-side Gemini endpoint using gemini-3.1-flash-lite
+  let activeWorkspaceRoot = process.cwd();
+
+  // =========================================================================
+  // PROJECT FOLDER & SANDBOXED FILE READ/WRITE ENDPOINTS (/api/project-folder/*)
+  // =========================================================================
+  app.get('/api/project-folder/status', (req, res) => {
+    const queryRoot =
+      typeof req.query.workspaceRoot === 'string' &&
+      req.query.workspaceRoot.trim()
+        ? req.query.workspaceRoot.trim()
+        : activeWorkspaceRoot;
+    const status = getProjectWorkspaceStatus(queryRoot);
+    res.status(status.ok ? 200 : 400).json(status);
+  });
+
+  app.post('/api/project-folder/select', (req, res) => {
+    const rawFolder = String(req.body?.workspaceRoot || '').trim();
+    const status = getProjectWorkspaceStatus(rawFolder);
+    if (!status.ok || !status.canonicalWorkspaceRoot) {
+      res.status(400).json(status);
+      return;
+    }
+    activeWorkspaceRoot = status.canonicalWorkspaceRoot;
+    res.json(status);
+  });
+
+  app.post('/api/project-folder/read-file', (req, res) => {
+    const folder =
+      String(req.body?.workspaceRoot || '').trim() || activeWorkspaceRoot;
+    const relativePath = String(req.body?.relativePath || '').trim();
+    const readOutcome = readSandboxedWorkspaceFile(folder, relativePath);
+    res.status(readOutcome.ok ? 200 : 400).json(readOutcome);
+  });
+
+  app.post('/api/project-folder/write-file', (req, res) => {
+    const folder =
+      String(req.body?.workspaceRoot || '').trim() || activeWorkspaceRoot;
+    const relativePath = String(req.body?.relativePath || '').trim();
+    const content = String(req.body?.content ?? '');
+    const writeOutcome = writeSandboxedWorkspaceFile(
+      folder,
+      relativePath,
+      content
+    );
+    res.status(writeOutcome.ok ? 200 : 400).json(writeOutcome);
+  });
+
+  // Ultra-fast server-side Gemini endpoint using gemini-3.1-flash-lite with real sandboxed project-folder file read/write support
   app.post('/api/zeus-orchestrate', async (req, res) => {
     const prompt = String(req.body?.prompt || '').trim();
     const mailContext = String(req.body?.mailContext || '').trim();
+    const workspaceRoot =
+      String(req.body?.workspaceRoot || '').trim() || activeWorkspaceRoot;
+    const requestedEdits: SandboxedFileEditRequest[] = Array.isArray(
+      req.body?.fileEdits
+    )
+      ? req.body.fileEdits
+      : [];
+
     if (!prompt) {
       res.status(400).json({ error: 'Task prompt is required.' });
       return;
+    }
+
+    const changedFiles: StructuredChangedFileReport[] = [];
+    const diffs: string[] = [];
+    let realFileMutationPerformed = false;
+
+    for (const edit of requestedEdits) {
+      if (!edit || !edit.relativePath) continue;
+      const writeResult = writeSandboxedWorkspaceFile(
+        workspaceRoot,
+        String(edit.relativePath),
+        String(edit.content ?? '')
+      );
+      changedFiles.push(writeResult.report);
+      if (
+        writeResult.ok &&
+        (writeResult.status === 'created' || writeResult.status === 'modified')
+      ) {
+        realFileMutationPerformed = true;
+        if (writeResult.diff) {
+          diffs.push(writeResult.diff);
+        }
+      }
     }
 
     const combinedPrompt = mailContext
@@ -105,18 +191,45 @@ async function startServer() {
       }
 
       const finalAgents = agents.length > 0 ? agents : ['athena'];
-      const outputText =
+      let outputText =
         typeof parsed?.output === 'string' && parsed.output.trim()
           ? parsed.output.trim()
           : finalAgents.includes('athena')
           ? `Athena: Ready to help with "${prompt}".`
           : `Zeus dispatched ${finalAgents.join(', ')} for "${prompt}".`;
 
+      if (realFileMutationPerformed) {
+        const savedSummary = changedFiles
+          .filter((f) => f.status === 'created' || f.status === 'modified')
+          .map((f) => `${f.relativePath} (${f.status}, ${f.sizeBytes}B)`)
+          .join(', ');
+        outputText += `\n[Sandboxed Project Folder Write (${workspaceRoot})]: Saved ${savedSummary}`;
+      }
+
       res.json({
         agents: finalAgents,
         output: outputText,
+        workspaceRoot,
+        changedFiles,
+        diffs,
+        realFileMutationPerformed,
       });
     } catch (error) {
+      if (realFileMutationPerformed) {
+        const savedSummary = changedFiles
+          .filter((f) => f.status === 'created' || f.status === 'modified')
+          .map((f) => `${f.relativePath} (${f.status}, ${f.sizeBytes}B)`)
+          .join(', ');
+        res.json({
+          agents: ['hephaestus'],
+          output: `Zeus & Hephaestus saved ${savedSummary} inside project folder "${workspaceRoot}".`,
+          workspaceRoot,
+          changedFiles,
+          diffs,
+          realFileMutationPerformed,
+        });
+        return;
+      }
       console.error('[Zeus Orchestrator API Error]:', error);
       res.status(500).json({
         error:
@@ -125,11 +238,55 @@ async function startServer() {
     }
   });
 
-  // Hermes Read-Mail (SEEN) Context Sync endpoint
+  // Hermes Read-Mail (SEEN) Context Sync endpoint:
+  // Performs real IMAP over TLS port 993 authentication and SEEN message retrieval when credentials are provided,
+  // surfaces diagnostic errors on IMAP auth/connection failure, and uses demo fallback ONLY when unconfigured/skipped.
   app.post('/api/hermes/sync-read-mails', async (req, res) => {
     const email = String(req.body?.email || '').trim();
+    const appPassword = String(req.body?.appPassword || '').trim();
     const imapServer = String(req.body?.imapServer || 'imap.gmail.com').trim();
-    const hasCredentials = Boolean(email && req.body?.appPassword);
+    const port = Number(req.body?.port) || 993;
+    const useTls =
+      typeof req.body?.useTls === 'boolean' ? req.body.useTls : port === 993;
+    const useDemoFallback = Boolean(req.body?.useDemoFallback);
+    const hasCredentials = Boolean(email && appPassword) && !useDemoFallback;
+
+    if (hasCredentials) {
+      const imapOutcome = await fetchSeenEmailsViaImap({
+        email,
+        appPassword,
+        imapServer: imapServer || 'imap.gmail.com',
+        port,
+        useTls,
+      });
+
+      if (!imapOutcome.ok) {
+        const statusCode =
+          imapOutcome.errorCode === 'IMAP_AUTH_FAILED' ||
+          imapOutcome.errorCode === 'INVALID_CREDENTIALS'
+            ? 401
+            : 502;
+        res.status(statusCode).json({
+          ok: false,
+          errorCode: imapOutcome.errorCode,
+          errorMessage: imapOutcome.errorMessage,
+          emailAccount: email,
+          imapServer: imapServer || 'imap.gmail.com',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        syncedAt: new Date().toISOString(),
+        source: 'imap-live',
+        emailAccount: email,
+        imapServer: imapServer || 'imap.gmail.com',
+        readCount: imapOutcome.readCount,
+        items: imapOutcome.items,
+      });
+      return;
+    }
 
     const sampleSeenEmails = [
       {
@@ -167,9 +324,10 @@ async function startServer() {
     ];
 
     res.json({
+      ok: true,
       syncedAt: new Date().toISOString(),
-      source: hasCredentials ? 'saved-credentials' : 'demo-fallback',
-      emailAccount: email || 'hermes.intel@olympus.local (Demo SEEN Feed)',
+      source: 'demo-fallback',
+      emailAccount: 'hermes.intel@olympus.local (Demo SEEN Feed)',
       imapServer: imapServer || 'imap.gmail.com',
       readCount: sampleSeenEmails.length,
       items: sampleSeenEmails,
@@ -263,11 +421,12 @@ async function startServer() {
       atlasInstanceId: String(
         req.body?.atlasInstanceId || 'atlas-desktop-local'
       ),
-      workspaceRoot: String(req.body?.workspaceRoot || process.cwd()),
+      workspaceRoot: String(req.body?.workspaceRoot || activeWorkspaceRoot),
       objective: String(req.body?.objective || ''),
       targetFiles: Array.isArray(req.body?.targetFiles)
         ? req.body.targetFiles.map(String)
         : [],
+      fileEdits: Array.isArray(req.body?.fileEdits) ? req.body.fileEdits : [],
       proposedCommands: Array.isArray(req.body?.proposedCommands)
         ? req.body.proposedCommands.map(String)
         : [],

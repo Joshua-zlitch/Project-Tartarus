@@ -86,6 +86,11 @@ export interface WorkspaceSecurityCheckResult {
   errorReason?: string;
 }
 
+export interface SandboxedFileEditRequest {
+  relativePath: string;
+  content: string;
+}
+
 export interface ChainOfBalanceAssignmentRequest {
   assignmentId: string;
   correlationId: string;
@@ -95,6 +100,7 @@ export interface ChainOfBalanceAssignmentRequest {
   workspaceRoot: string;
   objective: string;
   targetFiles?: string[];
+  fileEdits?: SandboxedFileEditRequest[];
   proposedCommands?: string[];
   constraints?: {
     readOnly?: boolean;
@@ -106,7 +112,13 @@ export interface ChainOfBalanceAssignmentRequest {
 
 export interface StructuredChangedFileReport {
   relativePath: string;
-  status: 'inspected' | 'proposed_only' | 'unchanged' | 'blocked';
+  status:
+    | 'inspected'
+    | 'created'
+    | 'modified'
+    | 'proposed_only'
+    | 'unchanged'
+    | 'blocked';
   existsOnDisk: boolean;
   sizeBytes?: number;
   note: string;
@@ -121,6 +133,7 @@ export interface ChainOfBalanceImplementationResult {
   assignedAgents: PantheonAgentRoleKey[];
   executionMode:
     | 'orchestration_and_bounded_inspection'
+    | 'sandboxed_workspace_write'
     | 'rejected_by_boundary_guard'
     | 'cancelled_by_operator';
   summary: string;
@@ -130,6 +143,7 @@ export interface ChainOfBalanceImplementationResult {
   diffs: string[];
   commandsExecuted: string[];
   commandsBlocked: Array<{ command: string; reason: string }>;
+  realFileMutationPerformed?: boolean;
   reviewRequired: boolean;
   followUpRecommendations: string[];
   unverifiedOrBlockedCapabilities: string[];

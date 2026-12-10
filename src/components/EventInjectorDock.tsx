@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { Send, Zap, Trash2, Mail, KeyRound, CheckCircle2 } from 'lucide-react';
+import {
+  Send,
+  Zap,
+  Trash2,
+  Mail,
+  KeyRound,
+  CheckCircle2,
+  FolderOpen,
+} from 'lucide-react';
 
 interface EventInjectorDockProps {
   onInitializeZeus: () => void;
@@ -9,6 +17,8 @@ interface EventInjectorDockProps {
   onOpenHermesCredentials: () => void;
   hasHermesCredentials: boolean;
   hermesContextCount: number;
+  activeProjectFolder?: string;
+  onOpenProjectFolder?: () => void;
 }
 
 export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
@@ -19,6 +29,8 @@ export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
   onOpenHermesCredentials,
   hasHermesCredentials,
   hermesContextCount,
+  activeProjectFolder,
+  onOpenProjectFolder,
 }) => {
   const [zeusPrompt, setZeusPrompt] = useState<string>('');
 
@@ -30,16 +42,22 @@ export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
     setZeusPrompt('');
   };
 
+  const folderDisplayName =
+    activeProjectFolder && activeProjectFolder !== '.'
+      ? activeProjectFolder.split(/[\\/]/).filter(Boolean).pop() ||
+        activeProjectFolder
+      : 'Project Root (.)';
+
   return (
     <aside
       data-control-dock="true"
       aria-label="Council Command & Prompt Dock"
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
-      className="w-[26rem] max-w-[calc(100vw-2rem)] bg-[#0B0F17]/90 backdrop-blur-md border border-[#1E293B] rounded-xl p-3.5 text-slate-100 shadow-2xl select-text space-y-2.5"
+      className="w-[27.5rem] max-w-[calc(100vw-2rem)] bg-[#0B0F17]/90 backdrop-blur-md border border-[#1E293B] rounded-xl p-3.5 text-slate-100 shadow-2xl select-text space-y-2.5"
     >
       {/* Top Action Row: Initialize Zeus + Summon Hermes (Messenger & Intel) + IMAP Credentials */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
         <button
           type="button"
           onClick={onInitializeZeus}
@@ -88,13 +106,27 @@ export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
 
       {/* Controlled 'Prompt Zeus' Text Input + Submit & Clear Arena Buttons */}
       <form onSubmit={handlePromptSubmit} className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <label
-            htmlFor="prompt-zeus-input"
-            className="block text-xs font-medium text-slate-300"
-          >
-            Prompt Zeus
-          </label>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="prompt-zeus-input"
+              className="block text-xs font-medium text-slate-300"
+            >
+              Prompt Zeus
+            </label>
+            {onOpenProjectFolder && (
+              <button
+                type="button"
+                data-testid="dock-project-folder-badge"
+                onClick={onOpenProjectFolder}
+                title={`Sandboxed Project Folder: ${activeProjectFolder || '.'} (click to open Project Folder & Code Read/Write panel)`}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-950/60 hover:border-cyan-400 text-[10px] font-mono text-cyan-300 transition-colors cursor-pointer"
+              >
+                <FolderOpen className="w-2.5 h-2.5 text-cyan-400 shrink-0" />
+                <span className="max-w-[9rem] truncate">{folderDisplayName}</span>
+              </button>
+            )}
+          </div>
           {hermesContextCount > 0 && (
             <span
               data-testid="hermes-context-badge"
@@ -107,16 +139,16 @@ export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
           <input
             id="prompt-zeus-input"
             type="text"
             value={zeusPrompt}
             onChange={(e) => setZeusPrompt(e.target.value)}
             onKeyDown={(e) => e.stopPropagation()}
-            placeholder="Ask Athena, sync Hermes mails, or assign a task..."
+            placeholder="Ask Athena, or 'save file notes.md: Hello'..."
             autoComplete="off"
-            className="w-full bg-[#070B14] border border-[#1E293B] focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            className="flex-1 min-w-[10rem] bg-[#070B14] border border-[#1E293B] focus:border-amber-500 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
           />
           <button
             type="submit"
@@ -129,6 +161,7 @@ export const EventInjectorDock: React.FC<EventInjectorDockProps> = ({
           </button>
           <button
             type="button"
+            data-testid="clear-arena-button"
             onClick={onClearArena}
             className="px-2.5 py-2 bg-slate-800/90 hover:bg-rose-500/20 hover:border-rose-500/50 text-slate-300 hover:text-rose-300 border border-[#1E293B] rounded-lg text-xs font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
             title="Emit arena_reset WebSocket event to despawn all agents and clear the terminal"

@@ -9664,7 +9664,38 @@ export const PhaserArena = forwardRef<PhaserArenaHandle, PhaserArenaProps>(
 
       gameRef.current = game;
 
+      const syncCanvasSize = () => {
+        if (!gameRef.current || !containerRef.current) return;
+        const w =
+          containerRef.current.clientWidth ||
+          window.innerWidth ||
+          1280;
+        const h =
+          containerRef.current.clientHeight ||
+          window.innerHeight ||
+          720;
+        if (w > 0 && h > 0) {
+          gameRef.current.scale.resize(w, h);
+        }
+      };
+
+      const resizeObserver =
+        typeof ResizeObserver !== 'undefined'
+          ? new ResizeObserver(() => syncCanvasSize())
+          : null;
+      if (resizeObserver && containerRef.current) {
+        resizeObserver.observe(containerRef.current);
+      }
+
+      window.addEventListener('resize', syncCanvasSize);
+      document.addEventListener('fullscreenchange', syncCanvasSize);
+
       return () => {
+        window.removeEventListener('resize', syncCanvasSize);
+        document.removeEventListener('fullscreenchange', syncCanvasSize);
+        if (resizeObserver) {
+          resizeObserver.disconnect();
+        }
         if (gameRef.current) {
           gameRef.current.destroy(true);
           gameRef.current = null;

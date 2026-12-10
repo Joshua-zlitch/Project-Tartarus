@@ -14,6 +14,7 @@ import {
   BOILERPLATE_FILES,
 } from '../data/boilerplateData';
 import { AtlasConnectorPanel } from './AtlasConnectorPanel';
+import { MountOlympusLogo } from './MountOlympusLogo';
 
 export type DrawerSection = 'commands' | 'code' | 'architecture' | 'atlas';
 
@@ -27,6 +28,8 @@ interface BoilerplateDrawerProps {
     assignedAgents: string[],
     summary: string
   ) => void;
+  activeProjectFolder?: string;
+  onProjectFolderChange?: (folder: string) => void;
 }
 
 export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
@@ -35,6 +38,8 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
   activeSection,
   onSectionChange,
   onZeusArenaDispatch,
+  activeProjectFolder,
+  onProjectFolderChange,
 }) => {
   const [selectedFileId, setSelectedFileId] = useState<string>('app-jsx');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -72,13 +77,16 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
       <div className="relative w-full max-w-4xl h-full bg-[#0B0F17] border-l border-[#1E293B] flex flex-col shadow-2xl">
         {/* Drawer Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#1E293B] bg-[#111827]">
-          <div>
-            <h2 className="text-lg font-semibold text-slate-100 font-display">
-              Project Tartarus — Configuration, Boilerplate &amp; ATLAS Connector
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              React + Vite + Tauri v2 (.exe) · Phaser.js Circular Arena · Chain of Balance Bridge (Disabled by Default)
-            </p>
+          <div className="flex items-center gap-3">
+            <MountOlympusLogo size={36} />
+            <div>
+              <h2 className="text-lg font-semibold text-slate-100 font-display">
+                Project Tartarus — Configuration, Boilerplate &amp; ATLAS Connector
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                React + Vite + Tauri v2 (.exe) · Phaser.js Circular Arena · Chain of Balance Bridge (Disabled by Default)
+              </p>
+            </div>
           </div>
           <button
             onClick={onClose}
@@ -345,7 +353,11 @@ export const BoilerplateDrawer: React.FC<BoilerplateDrawerProps> = ({
           )}
 
           {activeSection === 'atlas' && (
-            <AtlasConnectorPanel onZeusArenaDispatch={onZeusArenaDispatch} />
+            <AtlasConnectorPanel
+              onZeusArenaDispatch={onZeusArenaDispatch}
+              activeProjectFolder={activeProjectFolder}
+              onProjectFolderChange={onProjectFolderChange}
+            />
           )}
         </div>
       </div>

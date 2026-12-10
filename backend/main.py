@@ -11,6 +11,9 @@ import math
 import json
 import random
 import asyncio
+import imaplib
+import email
+from email.header import decode_header
 import multiprocessing
 from pathlib import Path
 from datetime import datetime, timezone
@@ -600,6 +603,230 @@ def is_loopback_ip(host: Optional[str]) -> bool:
     return cleaned in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient")
 
 
+ACTIVE_WORKSPACE_ROOT: Dict[str, str] = {"path": str(Path.cwd().resolve())}
+
+
+def validate_and_resolve_sandboxed_target(
+    workspace_root_str: str, relative_path_str: str
+) -> Tuple[bool, Optional[Path], Optional[Path], Optional[str], Optional[str]]:
+    raw_root = (workspace_root_str or ACTIVE_WORKSPACE_ROOT["path"]).strip()
+    if not raw_root or "\x00" in raw_root:
+        return False, None, None, None, "Invalid project folder path."
+    try:
+        canonical_root = Path(raw_root).resolve()
+    except Exception:
+        return False, None, None, None, "Unable to resolve project folder path."
+
+    if not canonical_root.exists() or not canonical_root.is_dir():
+        return False, canonical_root, None, None, "Selected project folder does not exist on disk."
+
+    if str(canonical_root) in ("/", "\\") or re.match(r"^[a-zA-Z]:\\?$", str(canonical_root)):
+        return False, canonical_root, None, None, "Filesystem root cannot be used as a project folder."
+
+    raw_rel = (relative_path_str or "").strip()
+    if not raw_rel or "\x00" in raw_rel:
+        return False, canonical_root, None, None, "Target file path is required."
+
+    norm_rel = raw_rel.replace("\\", "/")
+    if ".." in Path(norm_rel).parts or Path(raw_rel).is_absolute():
+        return (
+            False,
+            canonical_root,
+            None,
+            None,
+            f"Path escapes assigned workspace boundary ({canonical_root}).",
+        )
+
+    candidate = (canonical_root / norm_rel).resolve()
+    try:
+        rel_inside = candidate.relative_to(canonical_root)
+    except ValueError:
+        return (
+            False,
+            canonical_root,
+            None,
+            None,
+            "Symlink target or path resolves outside the assigned project folder.",
+        )
+
+    rel_posix = str(rel_inside).replace("\\", "/")
+    lower_rel = rel_posix.lower()
+    if (
+        lower_rel == ".env"
+        or lower_rel.startswith(".env.")
+        or "/.env" in lower_rel
+        or lower_rel.startswith(".git/hooks")
+        or lower_rel.startswith(".git/config")
+        or lower_rel.startswith(".ssh")
+    ):
+        return (
+            False,
+            canonical_root,
+            None,
+            None,
+            f"Direct access to protected file '{rel_posix}' is blocked by security policy.",
+        )
+
+    return True, canonical_root, candidate, rel_posix, None
+
+
+def decode_mime_header_value(raw_val: Optional[str]) -> str:
+    if not raw_val:
+        return ""
+    parts = decode_header(raw_val)
+    decoded_fragments: List[str] = []
+    for content, charset in parts:
+        if isinstance(content, bytes):
+            try:
+                decoded_fragments.append(content.decode(charset or "utf-8", errors="replace"))
+            except Exception:
+                decoded_fragments.append(content.decode("utf-8", errors="replace"))
+        else:
+            decoded_fragments.append(str(content))
+    return " ".join(decoded_fragments).strip()
+
+
+def fetch_seen_emails_imap_sync(
+    email_addr: str,
+    app_password: str,
+    imap_server: str,
+    port: int = 993,
+    use_tls: bool = True,
+    max_messages: int = 6,
+) -> Dict[str, Any]:
+    clean_email = (email_addr or "").strip()
+    clean_password = re.sub(r"\s+", "", (app_password or "").strip())
+    raw_password = (app_password or "").strip()
+    host = (imap_server or "imap.gmail.com").strip()
+
+    if not clean_email or not raw_password:
+        return {
+            "ok": False,
+            "errorCode": "INVALID_CREDENTIALS",
+            "errorMessage": "Both Email and App Password are required for IMAP authentication.",
+            "items": [],
+            "readCount": 0,
+        }
+
+    try:
+        if use_tls:
+            conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(host, port, timeout=10)
+        else:
+            conn = imaplib.IMAP4(host, port, timeout=10)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "errorCode": "IMAP_CONNECTION_FAILED",
+            "errorMessage": f"Failed to connect to IMAP server {host}:{port} ({exc}).",
+            "items": [],
+            "readCount": 0,
+        }
+
+    try:
+        try:
+            conn.login(clean_email, clean_password or raw_password)
+        except Exception as auth_exc:
+            if raw_password != clean_password:
+                conn.login(clean_email, raw_password)
+            else:
+                raise auth_exc
+    except Exception as auth_err:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "errorCode": "IMAP_AUTH_FAILED",
+            "errorMessage": (
+                f"IMAP authentication failed for {clean_email} on {host} ({auth_err}). "
+                "Verify your Email and 16-character App Password and ensure IMAP access is enabled."
+            ),
+            "items": [],
+            "readCount": 0,
+        }
+
+    try:
+        status, _ = conn.select("INBOX", readonly=True)
+        if status != "OK":
+            conn.logout()
+            return {
+                "ok": False,
+                "errorCode": "IMAP_PROTOCOL_ERROR",
+                "errorMessage": f"Unable to open INBOX on {host}.",
+                "items": [],
+                "readCount": 0,
+            }
+
+        search_status, search_data = conn.search(None, "SEEN")
+        if search_status != "OK" or not search_data:
+            conn.logout()
+            return {"ok": True, "items": [], "readCount": 0}
+
+        raw_ids = search_data[0].split()
+        total_seen = len(raw_ids)
+        recent_ids = list(reversed(raw_ids[-max_messages:]))
+        items: List[Dict[str, str]] = []
+
+        for seq_bytes in recent_ids:
+            seq_str = seq_bytes.decode("utf-8", errors="ignore")
+            f_status, f_data = conn.fetch(
+                seq_bytes, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODY.PEEK[TEXT]<0.500>)"
+            )
+            if f_status != "OK" or not f_data:
+                continue
+            raw_chunks = [
+                part[1].decode("utf-8", errors="replace")
+                for part in f_data
+                if isinstance(part, tuple) and len(part) > 1 and isinstance(part[1], (bytes, bytearray))
+            ]
+            combined = "\n".join(raw_chunks)
+            msg = email.message_from_string(combined)
+            sender = decode_mime_header_value(msg.get("From")) or "Unknown Sender"
+            subj_raw = decode_mime_header_value(msg.get("Subject")) or "(No Subject)"
+            subject = subj_raw if subj_raw.startswith("[SEEN]") else f"[SEEN] {subj_raw}"
+            date_str = (decode_mime_header_value(msg.get("Date")) or "Recent")[:28]
+            body_text = re.sub(r"<[^>]+>", " ", combined)
+            body_text = re.sub(r"\s+", " ", body_text).strip()
+            takeaway = (
+                body_text[:217] + "..."
+                if len(body_text) > 220
+                else (body_text or f'Read message regarding "{subj_raw}".')
+            )
+            items.append(
+                {
+                    "id": f"imap-seen-{seq_str}",
+                    "sender": sender,
+                    "subject": subject,
+                    "date": date_str,
+                    "keyTakeaway": takeaway,
+                }
+            )
+
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "items": items,
+            "readCount": total_seen,
+        }
+    except Exception as proto_err:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "errorCode": "IMAP_PROTOCOL_ERROR",
+            "errorMessage": f"Error reading SEEN messages from {host}: {proto_err}",
+            "items": [],
+            "readCount": 0,
+        }
+
+
 @app.get("/health")
 async def health_check() -> Dict[str, Any]:
     return {
@@ -610,6 +837,169 @@ async def health_check() -> Dict[str, Any]:
         "connected_clients": len(manager.active_connections),
         "active_agents": len(manager.agents),
         "atlas_connector_enabled": ATLAS_CONNECTOR_STATE["enabled"],
+        "workspace_root": ACTIVE_WORKSPACE_ROOT["path"],
+    }
+
+
+@app.get("/api/project-folder/status")
+async def project_folder_status(workspaceRoot: Optional[str] = None) -> Any:
+    target_root = (workspaceRoot or ACTIVE_WORKSPACE_ROOT["path"]).strip()
+    try:
+        resolved = Path(target_root).resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "workspaceRoot": target_root,
+                    "canonicalWorkspaceRoot": None,
+                    "existsOnDisk": False,
+                    "files": [],
+                    "errorReason": "Selected project folder does not exist on disk.",
+                },
+            )
+        files: List[Dict[str, Any]] = []
+        for item in sorted(resolved.iterdir()):
+            if len(files) >= 50:
+                break
+            if item.name.startswith(".env") or item.name in ("node_modules", ".git", "dist", "target"):
+                continue
+            if item.is_file():
+                st = item.stat()
+                files.append(
+                    {
+                        "relativePath": item.name,
+                        "sizeBytes": st.st_size,
+                        "updatedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                    }
+                )
+        return {
+            "ok": True,
+            "workspaceRoot": target_root,
+            "canonicalWorkspaceRoot": str(resolved),
+            "existsOnDisk": True,
+            "files": files,
+        }
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "workspaceRoot": target_root,
+                "canonicalWorkspaceRoot": None,
+                "existsOnDisk": False,
+                "files": [],
+                "errorReason": str(exc),
+            },
+        )
+
+
+@app.post("/api/project-folder/select")
+async def project_folder_select(payload: Dict[str, Any]) -> Any:
+    raw_root = str(payload.get("workspaceRoot") or "").strip()
+    if not raw_root:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "errorReason": "Project folder path is required."},
+        )
+    resolved = Path(raw_root).resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "workspaceRoot": raw_root,
+                "canonicalWorkspaceRoot": None,
+                "existsOnDisk": False,
+                "files": [],
+                "errorReason": "Selected project folder does not exist on disk.",
+            },
+        )
+    ACTIVE_WORKSPACE_ROOT["path"] = str(resolved)
+    return await project_folder_status(str(resolved))
+
+
+@app.post("/api/project-folder/read-file")
+async def project_folder_read_file(payload: Dict[str, Any]) -> Any:
+    ws_root = str(payload.get("workspaceRoot") or ACTIVE_WORKSPACE_ROOT["path"]).strip()
+    rel_path = str(payload.get("relativePath") or "").strip()
+    ok, canonical_root, candidate, norm_rel, err = validate_and_resolve_sandboxed_target(
+        ws_root, rel_path
+    )
+    if not ok or not candidate or not canonical_root:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "workspaceRoot": ws_root,
+                "relativePath": rel_path,
+                "errorReason": err,
+            },
+        )
+    if not candidate.exists() or not candidate.is_file():
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "workspaceRoot": str(canonical_root),
+                "relativePath": norm_rel,
+                "errorReason": f"File '{norm_rel}' does not exist in project folder.",
+            },
+        )
+    content = candidate.read_text(encoding="utf-8")
+    return {
+        "ok": True,
+        "workspaceRoot": str(canonical_root),
+        "relativePath": norm_rel,
+        "content": content,
+        "sizeBytes": candidate.stat().st_size,
+    }
+
+
+@app.post("/api/project-folder/write-file")
+async def project_folder_write_file(payload: Dict[str, Any]) -> Any:
+    ws_root = str(payload.get("workspaceRoot") or ACTIVE_WORKSPACE_ROOT["path"]).strip()
+    rel_path = str(payload.get("relativePath") or "").strip()
+    content = str(payload.get("content") or "")
+    ok, canonical_root, candidate, norm_rel, err = validate_and_resolve_sandboxed_target(
+        ws_root, rel_path
+    )
+    if not ok or not candidate or not canonical_root or not norm_rel:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "workspaceRoot": ws_root,
+                "relativePath": rel_path,
+                "status": "blocked",
+                "errorReason": err,
+                "report": {
+                    "relativePath": rel_path,
+                    "status": "blocked",
+                    "existsOnDisk": False,
+                    "note": err or "Blocked by workspace boundary guard.",
+                },
+            },
+        )
+
+    existed = candidate.exists() and candidate.is_file()
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    candidate.write_text(content, encoding="utf-8")
+    size_b = candidate.stat().st_size
+    write_status = "modified" if existed else "created"
+    return {
+        "ok": True,
+        "workspaceRoot": str(canonical_root),
+        "relativePath": norm_rel,
+        "status": write_status,
+        "sizeBytes": size_b,
+        "report": {
+            "relativePath": norm_rel,
+            "status": write_status,
+            "existsOnDisk": True,
+            "sizeBytes": size_b,
+            "note": f"Saved inside sandboxed project folder ({size_b} bytes).",
+        },
     }
 
 
@@ -617,8 +1007,45 @@ async def health_check() -> Dict[str, Any]:
 async def zeus_orchestrate_endpoint(payload: Dict[str, Any]) -> Any:
     prompt = str(payload.get("prompt") or "").strip()
     mail_context = str(payload.get("mailContext") or "").strip()
+    ws_root = str(payload.get("workspaceRoot") or ACTIVE_WORKSPACE_ROOT["path"]).strip()
+    file_edits = payload.get("fileEdits") if isinstance(payload.get("fileEdits"), list) else []
+
     if not prompt:
         return JSONResponse(status_code=400, content={"error": "Task prompt is required."})
+
+    changed_files: List[Dict[str, Any]] = []
+    real_mutation = False
+    for edit in file_edits:
+        if not isinstance(edit, dict):
+            continue
+        rel_p = str(edit.get("relativePath") or "").strip()
+        file_c = str(edit.get("content") or "")
+        ok, _c_root, candidate, norm_rel, err = validate_and_resolve_sandboxed_target(ws_root, rel_p)
+        if ok and candidate and norm_rel:
+            existed = candidate.exists()
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_text(file_c, encoding="utf-8")
+            sz = candidate.stat().st_size
+            st_label = "modified" if existed else "created"
+            real_mutation = True
+            changed_files.append(
+                {
+                    "relativePath": norm_rel,
+                    "status": st_label,
+                    "existsOnDisk": True,
+                    "sizeBytes": sz,
+                    "note": f"Saved inside project folder ({sz} bytes).",
+                }
+            )
+        else:
+            changed_files.append(
+                {
+                    "relativePath": rel_p,
+                    "status": "blocked",
+                    "existsOnDisk": False,
+                    "note": err or "Blocked by boundary guard.",
+                }
+            )
 
     combined_prompt = (
         f"{prompt}\n\n[HERMES READ-MAIL CONTEXT INTEL (SEEN EMAILS)]:\n{mail_context}"
@@ -636,18 +1063,73 @@ async def zeus_orchestrate_endpoint(payload: Dict[str, Any]) -> Any:
             names = ", ".join(PANTHEON_TEMPLATES[k]["name"] for k in selected_keys)
             output_text = f'Dispatched {names} to execute: "{prompt}".'
 
-    return {"agents": selected_keys, "output": output_text}
+    if real_mutation:
+        saved_names = ", ".join(
+            f"{f['relativePath']} ({f['status']})"
+            for f in changed_files
+            if f["status"] in ("created", "modified")
+        )
+        output_text += f"\n[Sandboxed Project Folder Write ({ws_root})]: Saved {saved_names}"
+
+    return {
+        "agents": selected_keys,
+        "output": output_text,
+        "workspaceRoot": ws_root,
+        "changedFiles": changed_files,
+        "realFileMutationPerformed": real_mutation,
+    }
 
 
 @app.post("/api/hermes/sync-read-mails")
-async def hermes_sync_read_mails_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
-    email = str(payload.get("email") or "").strip()
+async def hermes_sync_read_mails_endpoint(payload: Dict[str, Any]) -> Any:
+    email_addr = str(payload.get("email") or "").strip()
+    app_password = str(payload.get("appPassword") or "").strip()
     imap_server = str(payload.get("imapServer") or "imap.gmail.com").strip()
-    has_credentials = bool(email and payload.get("appPassword"))
+    port = int(payload.get("port") or 993)
+    use_tls = bool(payload.get("useTls", port == 993))
+    use_demo_fallback = bool(payload.get("useDemoFallback", False))
+    has_credentials = bool(email_addr and app_password) and not use_demo_fallback
+
+    if has_credentials:
+        imap_outcome = await asyncio.to_thread(
+            fetch_seen_emails_imap_sync,
+            email_addr,
+            app_password,
+            imap_server or "imap.gmail.com",
+            port,
+            use_tls,
+        )
+        if not imap_outcome.get("ok"):
+            status_code = (
+                401
+                if imap_outcome.get("errorCode") in ("IMAP_AUTH_FAILED", "INVALID_CREDENTIALS")
+                else 502
+            )
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "ok": False,
+                    "errorCode": imap_outcome.get("errorCode"),
+                    "errorMessage": imap_outcome.get("errorMessage"),
+                    "emailAccount": email_addr,
+                    "imapServer": imap_server or "imap.gmail.com",
+                },
+            )
+        return {
+            "ok": True,
+            "syncedAt": datetime.now(timezone.utc).isoformat(),
+            "source": "imap-live",
+            "emailAccount": email_addr,
+            "imapServer": imap_server or "imap.gmail.com",
+            "readCount": imap_outcome.get("readCount", 0),
+            "items": imap_outcome.get("items", []),
+        }
+
     return {
+        "ok": True,
         "syncedAt": datetime.now(timezone.utc).isoformat(),
-        "source": "saved-credentials" if has_credentials else "demo-fallback",
-        "emailAccount": email or "hermes.intel@olympus.local (Demo SEEN Feed)",
+        "source": "demo-fallback",
+        "emailAccount": "hermes.intel@olympus.local (Demo SEEN Feed)",
         "imapServer": imap_server or "imap.gmail.com",
         "readCount": len(SAMPLE_HERMES_SEEN_EMAILS),
         "items": SAMPLE_HERMES_SEEN_EMAILS,

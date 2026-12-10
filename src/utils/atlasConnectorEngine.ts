@@ -17,6 +17,7 @@ import {
   isLoopbackAddress,
   validateWorkspaceBoundaries,
 } from './atlasWorkspaceSecurity';
+import { writeSandboxedWorkspaceFile } from './projectWorkspaceService';
 
 export const INTEGRATION_VERSION = '1.0.0';
 export const CHAIN_OF_BALANCE_PROTOCOL_VERSION = 'cob/1.0';
@@ -642,15 +643,26 @@ export class AtlasConnectorEngine {
       (request.correlationId || '').trim() || `cob-corr-${Date.now()}`;
     const objective = (request.objective || '').trim();
 
+    const requestedEdits = Array.isArray(request.fileEdits)
+      ? request.fileEdits.filter(
+          (e) => e && typeof e.relativePath === 'string' && e.relativePath.trim()
+        )
+      : [];
+
+    const combinedTargetFiles = [
+      ...(Array.isArray(request.targetFiles) ? request.targetFiles : []),
+      ...requestedEdits.map((e) => e.relativePath),
+    ];
+
     const initialSecurityCheck = validateWorkspaceBoundaries({
       workspaceRoot: request.workspaceRoot,
-      targetFiles: request.targetFiles,
+      targetFiles: combinedTargetFiles,
       proposedCommands: request.proposedCommands,
     });
 
     const selectedAgents = selectMinimumPantheonAgentsForObjective(
       objective,
-      request.targetFiles
+      combinedTargetFiles
     );
 
     const record: TrackedAssignmentRecord = {
@@ -711,6 +723,7 @@ export class AtlasConnectorEngine {
         diffs: [],
         commandsExecuted: [],
         commandsBlocked: [],
+        realFileMutationPerformed: false,
         reviewRequired: false,
         followUpRecommendations: [
           `Use Chain of Balance protocol version ${CHAIN_OF_BALANCE_PROTOCOL_VERSION}.`,
@@ -768,6 +781,7 @@ export class AtlasConnectorEngine {
         diffs: [],
         commandsExecuted: [],
         commandsBlocked: initialSecurityCheck.blockedCommands,
+        realFileMutationPerformed: false,
         reviewRequired: true,
         followUpRecommendations: [
           'Ensure all target file paths remain strictly inside the canonical workspaceRoot.',
@@ -804,13 +818,43 @@ export class AtlasConnectorEngine {
       `Zeus routing objective to ${selectedAgents.join(', ')}.`
     );
 
-    // Bounded read-only workspace inspection on validated target files
+    // Bounded workspace inspection & optional sandboxed file writes inside canonicalRoot
     const fileReports: StructuredChangedFileReport[] = [];
+    const diffs: string[] = [];
     let inspectedCount = 0;
+    let writtenCount = 0;
     const canonicalRoot = initialSecurityCheck.canonicalWorkspaceRoot!;
     const isWinStyle = /^[a-zA-Z]:[\\/]/.test(canonicalRoot);
+    const readOnlyConstraint = Boolean(request.constraints?.readOnly);
+
+    const editedPathsSet = new Set<string>();
+    if (!readOnlyConstraint && requestedEdits.length > 0) {
+      for (const edit of requestedEdits) {
+        const writeOutcome = writeSandboxedWorkspaceFile(
+          canonicalRoot,
+          edit.relativePath,
+          String(edit.content ?? '')
+        );
+        editedPathsSet.add(writeOutcome.relativePath);
+        fileReports.push(writeOutcome.report);
+        if (
+          writeOutcome.ok &&
+          (writeOutcome.status === 'created' ||
+            writeOutcome.status === 'modified')
+        ) {
+          writtenCount++;
+          if (writeOutcome.diff) {
+            diffs.push(writeOutcome.diff);
+          }
+        }
+      }
+    }
 
     for (const relPath of initialSecurityCheck.validatedTargetPaths) {
+      const normalizedRel = relPath.replace(/\\/g, '/');
+      if (editedPathsSet.has(normalizedRel)) {
+        continue;
+      }
       const fullCandidate = isWinStyle
         ? path.win32.resolve(canonicalRoot, relPath)
         : path.resolve(canonicalRoot, relPath);
@@ -870,6 +914,8 @@ export class AtlasConnectorEngine {
     this.lastTaskExchangeTime = completedIso;
     this.savePersistedSettings();
 
+    const realMutationPerformed = writtenCount > 0;
+
     record.result = {
       assignmentId,
       correlationId,
@@ -877,20 +923,25 @@ export class AtlasConnectorEngine {
       finalState,
       orchestrator: 'zeus',
       assignedAgents: selectedAgents,
-      executionMode: 'orchestration_and_bounded_inspection',
-      summary: `Zeus & [${selectedAgents.join(', ')}] analyzed assignment "${objective}" across ${initialSecurityCheck.validatedTargetPaths.length} validated workspace path(s) (${inspectedCount} existing file(s) inspected on disk).`,
+      executionMode: realMutationPerformed
+        ? 'sandboxed_workspace_write'
+        : 'orchestration_and_bounded_inspection',
+      summary: realMutationPerformed
+        ? `Zeus & [${selectedAgents.join(', ')}] executed "${objective}" and saved ${writtenCount} sandboxed file(s) inside "${canonicalRoot}" (${inspectedCount} additional file(s) inspected).`
+        : `Zeus & [${selectedAgents.join(', ')}] analyzed assignment "${objective}" across ${initialSecurityCheck.validatedTargetPaths.length} validated workspace path(s) (${inspectedCount} existing file(s) inspected on disk).`,
       zeusAnalysisOutput: zeusOutput,
       changedFiles: fileReports,
       inspectedFilesCount: inspectedCount,
-      diffs: [],
+      diffs,
       commandsExecuted: [],
       commandsBlocked: initialSecurityCheck.blockedCommands,
+      realFileMutationPerformed: realMutationPerformed,
       reviewRequired: requireReview,
       followUpRecommendations: [
         `Review ${selectedAgents.map((a) => a.toUpperCase()).join(' & ')}'s analysis in the Tartarus Output Terminal before applying file patches.`,
       ],
       unverifiedOrBlockedCapabilities: [
-        'Autonomous multi-file disk patching and arbitrary shell execution are disabled in Project Tartarus; file reports reflect truthful bounded inspection and orchestration analysis.',
+        'Autonomous Git commits/pushes and out-of-workspace shell execution remain permanently blocked by policy; all file writes are strictly confined to the canonical project folder.',
       ],
       startedAt: nowIso,
       completedAt: completedIso,
@@ -934,6 +985,7 @@ export class AtlasConnectorEngine {
         diffs: [],
         commandsExecuted: [],
         commandsBlocked: record.securityCheck.blockedCommands,
+        realFileMutationPerformed: false,
         reviewRequired: false,
         followUpRecommendations: [],
         unverifiedOrBlockedCapabilities: [],
@@ -985,9 +1037,9 @@ export class AtlasConnectorEngine {
         loopbackOnlyVerified: true,
         workspaceBoundaryGuardVerified: true,
         gitMutationBlocked: true,
-        realFileMutationAvailable: false,
+        realFileMutationAvailable: true,
         honestCapabilityNote:
-          'Chain of Balance adapter runs isolated from ws://127.0.0.1:8000/ws. Enforces canonical workspace path confinement, blocks autonomous Git mutations, performs bounded read-only file inspection, and routes tasks through Zeus to the minimum required Pantheon agents without fabricating file edits or command outputs.',
+          'Chain of Balance adapter runs isolated from ws://127.0.0.1:8000/ws. Enforces canonical workspace path confinement, blocks autonomous Git mutations, supports real sandboxed file reads and writes inside the selected project folder, and routes tasks through Zeus to the minimum required Pantheon agents.',
       },
     };
   }

@@ -5,7 +5,6 @@ import {
   Unlink,
   RefreshCw,
   CheckCircle2,
-  AlertTriangle,
   Lock,
   Cpu,
   Play,
@@ -13,6 +12,9 @@ import {
   FileCheck2,
   Clock,
   Terminal,
+  FolderOpen,
+  FileCode,
+  Save,
 } from 'lucide-react';
 import {
   AtlasConnectorSettingsState,
@@ -23,8 +25,12 @@ import {
 import { resolveApiUrl } from '../utils/apiBaseUrl';
 
 const LOCAL_STORAGE_ENABLED_KEY = 'tartarus_atlas_connector_enabled_v1';
+export const LOCAL_STORAGE_PROJECT_FOLDER_KEY =
+  'tartarus_selected_project_folder_v1';
 
 interface AtlasConnectorPanelProps {
+  activeProjectFolder?: string;
+  onProjectFolderChange?: (nextFolder: string) => void;
   onZeusArenaDispatch?: (
     objective: string,
     assignedAgents: string[],
@@ -93,9 +99,9 @@ const DEFAULT_FALLBACK_STATE: AtlasConnectorSettingsState = {
     loopbackOnlyVerified: true,
     workspaceBoundaryGuardVerified: true,
     gitMutationBlocked: true,
-    realFileMutationAvailable: false,
+    realFileMutationAvailable: true,
     honestCapabilityNote:
-      'Chain of Balance adapter runs isolated from ws://127.0.0.1:8000/ws. Enforces canonical workspace path confinement, blocks autonomous Git mutations, performs bounded read-only file inspection, and routes tasks through Zeus to the minimum required Pantheon agents without fabricating file edits or command outputs.',
+      'Chain of Balance adapter runs isolated from ws://127.0.0.1:8000/ws. Enforces canonical workspace path confinement, blocks autonomous Git mutations, supports real sandboxed file reads and writes inside the selected project folder, and routes tasks through Zeus to the minimum required Pantheon agents.',
   },
 };
 
@@ -725,15 +731,15 @@ export const AtlasConnectorPanel: React.FC<AtlasConnectorPanelProps> = ({
               </span>
             </li>
             <li className="flex items-start gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Honest Capability Boundary:</strong> Tartarus performs
-                real bounded read-only file inspection and Zeus specialist
-                analysis; it reports{' '}
-                <code className="text-amber-300">
-                  realFileMutationAvailable: false
-                </code>{' '}
-                and never fabricates file edits.
+                <strong>Sandboxed File Read &amp; Write:</strong> Tartarus
+                supports real bounded file reading, creation, editing, and
+                saving inside the selected Project Folder (
+                <code className="text-emerald-300">
+                  realFileMutationAvailable: true
+                </code>
+                ).
               </span>
             </li>
           </ul>

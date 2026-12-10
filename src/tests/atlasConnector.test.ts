@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -15,6 +16,16 @@ import {
   parseZeusTaskPrompt,
 } from '../data/pantheonRoster';
 import { TrackedAssignmentRecord } from '../types/atlasConnector';
+import {
+  getProjectWorkspaceStatus,
+  readSandboxedWorkspaceFile,
+  writeSandboxedWorkspaceFile,
+} from '../utils/projectWorkspaceService';
+import {
+  fetchSeenEmailsViaImap,
+  decodeMimeHeader,
+} from '../utils/imapReadMailClient';
+import { inferImapServerFromEmail } from '../utils/hermesMailService';
 
 interface TestCase {
   name: string;
@@ -47,7 +58,7 @@ test('1. Fresh initialization defaults to Disabled (false) and blocks unopted ha
   assert.equal(initialState.atlasIdentity, null);
   assert.equal(initialState.protocolVersion, 'cob/1.0');
   assert.equal(initialState.integrationVersion, '1.0.0');
-  assert.equal(initialState.capabilityAudit.realFileMutationAvailable, false);
+  assert.equal(initialState.capabilityAudit.realFileMutationAvailable, true);
 
   // Handshake must be rejected when Tartarus connector is disabled
   const handshakeAttempt = engine.handleAtlasHandshake({
@@ -454,9 +465,301 @@ test('6. Security boundaries block path traversal, out-of-workspace access, syml
   assert.equal(gitGuardCheck.blockedCommands.length, 4);
 });
 
+// ---------------------------------------------------------------------------
+// 6. Project Folder Selection & Real Sandboxed File Read / Write / Save
+// ---------------------------------------------------------------------------
+test('7. Project Folder service performs real sandboxed file creation, editing, reading, and diffing while blocking traversal, symlink parent escapes, and sensitive files', async () => {
+  const tempProjectRoot = createTempDir('tartarus-sandbox-proj-');
+  const tempOutsideRoot = createTempDir('tartarus-outside-proj-');
+  const tempManifestDir = createTempDir('tartarus-manifest-proj-');
+
+  // 1. Validate project workspace status
+  const status = getProjectWorkspaceStatus(tempProjectRoot);
+  assert.equal(status.ok, true);
+  assert.equal(status.canonicalWorkspaceRoot, fs.realpathSync(tempProjectRoot));
+
+  // 2. Create a new file inside a nested subdirectory in the selected project folder
+  const createRes = writeSandboxedWorkspaceFile(
+    tempProjectRoot,
+    'src/feature/olympusNote.ts',
+    'export const OLYMPUS_STATUS = "ACTIVE";\n'
+  );
+  assert.equal(createRes.ok, true);
+  assert.equal(createRes.status, 'created');
+  assert.ok(createRes.diff?.includes('export const OLYMPUS_STATUS = "ACTIVE";'));
+
+  // 3. Read back the newly created file from disk
+  const readRes1 = readSandboxedWorkspaceFile(
+    tempProjectRoot,
+    'src/feature/olympusNote.ts'
+  );
+  assert.equal(readRes1.ok, true);
+  assert.equal(readRes1.content, 'export const OLYMPUS_STATUS = "ACTIVE";\n');
+
+  // 4. Modify the existing file and verify unified diff preview
+  const modifyRes = writeSandboxedWorkspaceFile(
+    tempProjectRoot,
+    'src/feature/olympusNote.ts',
+    'export const OLYMPUS_STATUS = "UPGRADED";\nexport const PANTHEON_COUNT = 7;\n'
+  );
+  assert.equal(modifyRes.ok, true);
+  assert.equal(modifyRes.status, 'modified');
+  assert.ok(modifyRes.diff?.includes('- export const OLYMPUS_STATUS = "ACTIVE";'));
+  assert.ok(modifyRes.diff?.includes('+ export const OLYMPUS_STATUS = "UPGRADED";'));
+
+  // 5. Block relative path traversal (`../`) on write
+  const traversalWrite = writeSandboxedWorkspaceFile(
+    tempProjectRoot,
+    '../escaped-file.txt',
+    'should not write'
+  );
+  assert.equal(traversalWrite.ok, false);
+  assert.equal(
+    fs.existsSync(path.join(tempProjectRoot, '..', 'escaped-file.txt')),
+    false
+  );
+
+  // 6. Block writing to a new file inside a symlinked parent directory that points outside the project root
+  const symlinkedSubdir = path.join(tempProjectRoot, 'linked-outside-dir');
+  fs.symlinkSync(tempOutsideRoot, symlinkedSubdir);
+
+  const symlinkParentWrite = writeSandboxedWorkspaceFile(
+    tempProjectRoot,
+    'linked-outside-dir/sneaky.txt',
+    'blocked symlink escape'
+  );
+  assert.equal(
+    symlinkParentWrite.ok,
+    false,
+    'Must block creating a new file inside a symlinked parent directory pointing outside the workspace'
+  );
+  assert.equal(
+    fs.existsSync(path.join(tempOutsideRoot, 'sneaky.txt')),
+    false
+  );
+
+  // 7. Block writing to sensitive files (.env, .git/hooks/pre-commit, .git/config)
+  for (const sensitiveRel of ['.env', '.git/hooks/pre-commit', '.git/config']) {
+    const blockedSensitive = writeSandboxedWorkspaceFile(
+      tempProjectRoot,
+      sensitiveRel,
+      'SECRET=123'
+    );
+    assert.equal(
+      blockedSensitive.ok,
+      false,
+      `Must block writing to sensitive path ${sensitiveRel}`
+    );
+  }
+
+  // 8. Verify AtlasConnectorEngine.submitAssignment executes sandboxed fileEdits and records realFileMutationPerformed: true
+  const engine = new AtlasConnectorEngine({
+    installDirectory: process.cwd(),
+    customManifestDir: tempManifestDir,
+  });
+  engine.enableConnector();
+  engine.handleAtlasHandshake({
+    instanceId: 'atlas-sandbox-writer',
+    appName: 'ATLAS Desktop',
+    version: '2.4.0',
+    protocolVersion: 'cob/1.0',
+    loopbackEndpoint: 'http://127.0.0.1:7420/cob',
+    remoteAddress: '127.0.0.1',
+    atlasOptInConfirmed: true,
+  });
+
+  const writeAssignment = await engine.submitAssignment(
+    {
+      assignmentId: 'assign-write-01',
+      correlationId: 'corr-write-01',
+      idempotencyKey: 'idem-write-01',
+      protocolVersion: 'cob/1.0',
+      atlasInstanceId: 'atlas-sandbox-writer',
+      workspaceRoot: tempProjectRoot,
+      objective: 'Create Hephaestus module inside sandboxed project folder',
+      targetFiles: ['src/feature/olympusNote.ts'],
+      fileEdits: [
+        {
+          relativePath: 'src/feature/hephaestusForge.ts',
+          content: 'export const FORGE_READY = true;\n',
+        },
+      ],
+      timestamp: new Date().toISOString(),
+    },
+    '127.0.0.1'
+  );
+
+  assert.equal(writeAssignment.accepted, true);
+  assert.equal(writeAssignment.record?.state, 'COMPLETED');
+  assert.equal(
+    writeAssignment.record?.result?.executionMode,
+    'sandboxed_workspace_write'
+  );
+  assert.equal(
+    writeAssignment.record?.result?.realFileMutationPerformed,
+    true
+  );
+  assert.equal(
+    fs.readFileSync(
+      path.join(tempProjectRoot, 'src/feature/hephaestusForge.ts'),
+      'utf-8'
+    ),
+    'export const FORGE_READY = true;\n'
+  );
+
+  fs.rmSync(tempProjectRoot, { recursive: true, force: true });
+  fs.rmSync(tempOutsideRoot, { recursive: true, force: true });
+  fs.rmSync(tempManifestDir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Hermes Live IMAP Read-Mail (`SEEN`) Sync & Auth Failure Diagnostics
+// ---------------------------------------------------------------------------
+test('8. Hermes IMAP client auto-detects IMAP host, fetches real SEEN messages from an IMAP server, and surfaces explicit auth failure diagnostics without fake demo data', async () => {
+  // 1. Auto-detect IMAP host silently from email domain
+  assert.equal(inferImapServerFromEmail('user@gmail.com'), 'imap.gmail.com');
+  assert.equal(
+    inferImapServerFromEmail('architect@outlook.com'),
+    'outlook.office365.com'
+  );
+  assert.equal(
+    inferImapServerFromEmail('founder@yahoo.com'),
+    'imap.mail.yahoo.com'
+  );
+  assert.equal(
+    inferImapServerFromEmail('hermes@olympus.org'),
+    'imap.olympus.org'
+  );
+
+  // 2. Decode RFC 2047 MIME words in subject lines
+  assert.equal(
+    decodeMimeHeader('=?UTF-8?B?SGVybWVzIENhZHVjZXVzIFN5bmM=?='),
+    'Hermes Caduceus Sync'
+  );
+
+  // 3. Spin up a local loopback mock IMAP4rev1 server to verify real protocol LOGIN, EXAMINE INBOX, SEARCH SEEN, and FETCH
+  const mockImapServer = net.createServer((socket) => {
+    socket.on('error', () => {
+      // Ignore client disconnect on LOGOUT
+    });
+    const safeWrite = (payload: string) => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(payload);
+      }
+    };
+    safeWrite('* OK [CAPABILITY IMAP4rev1] Mock Olympus IMAP Server Ready\r\n');
+    let buffer = '';
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf-8');
+      let lineEnd = buffer.indexOf('\r\n');
+      while (lineEnd !== -1) {
+        const line = buffer.slice(0, lineEnd).trim();
+        buffer = buffer.slice(lineEnd + 2);
+
+        const firstSpace = line.indexOf(' ');
+        const tag = firstSpace !== -1 ? line.slice(0, firstSpace) : 'A000';
+        const rest = firstSpace !== -1 ? line.slice(firstSpace + 1) : '';
+
+        if (rest.startsWith('LOGIN ')) {
+          if (rest.includes('"valid@olympus.dev"') && rest.includes('"correct-app-pass"')) {
+            safeWrite(`${tag} OK LOGIN completed\r\n`);
+          } else {
+            safeWrite(`${tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n`);
+          }
+        } else if (rest.startsWith('EXAMINE ')) {
+          safeWrite('* 2 EXISTS\r\n');
+          safeWrite(`${tag} OK [READ-ONLY] EXAMINE completed\r\n`);
+        } else if (rest.startsWith('SEARCH SEEN')) {
+          safeWrite('* SEARCH 1 2\r\n');
+          safeWrite(`${tag} OK SEARCH completed\r\n`);
+        } else if (rest.startsWith('FETCH 2 ')) {
+          const msg2 =
+            'From: Athena Strategy <athena@olympus.dev>\r\n' +
+            'Subject: [Council] Mount Olympus Fullscreen & Sandbox Active\r\n' +
+            'Date: Mon, 09 Dec 2026 10:15:00 +0000\r\n' +
+            '\r\n' +
+            'Confirmed that sandboxed file read/write and true fullscreen resize are verified.\r\n';
+          safeWrite(
+            `* 2 FETCH (FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM DATE)] {${Buffer.byteLength(msg2)}}\r\n${msg2})\r\n`
+          );
+          safeWrite(`${tag} OK FETCH completed\r\n`);
+        } else if (rest.startsWith('FETCH 1 ')) {
+          const msg1 =
+            'From: Hephaestus Forge <hephaestus@olympus.dev>\r\n' +
+            'Subject: [Sidecar] Tauri v2 PyInstaller Target Triple Ready\r\n' +
+            'Date: Mon, 09 Dec 2026 09:00:00 +0000\r\n' +
+            '\r\n' +
+            'PyInstaller sidecar binary and Cargo.toml configuration are ready for Windows packaging.\r\n';
+          safeWrite(
+            `* 1 FETCH (FLAGS (\\Seen) BODY[HEADER.FIELDS (SUBJECT FROM DATE)] {${Buffer.byteLength(msg1)}}\r\n${msg1})\r\n`
+          );
+          safeWrite(`${tag} OK FETCH completed\r\n`);
+        } else if (rest.startsWith('LOGOUT')) {
+          safeWrite('* BYE IMAP4rev1 Server logging out\r\n');
+          safeWrite(`${tag} OK LOGOUT completed\r\n`);
+        }
+
+        lineEnd = buffer.indexOf('\r\n');
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) =>
+    mockImapServer.listen(0, '127.0.0.1', () => resolve())
+  );
+  const address = mockImapServer.address() as net.AddressInfo;
+
+  try {
+    // 4. Valid credentials must authenticate and return parsed SEEN messages
+    const validResult = await fetchSeenEmailsViaImap({
+      email: 'valid@olympus.dev',
+      appPassword: 'correct-app-pass',
+      imapServer: '127.0.0.1',
+      port: address.port,
+      useTls: false,
+      maxMessages: 5,
+    });
+
+    assert.equal(validResult.ok, true, 'Valid IMAP credentials must succeed');
+    assert.equal(validResult.readCount, 2);
+    assert.equal(validResult.items.length, 2);
+    assert.equal(
+      validResult.items[0].subject,
+      '[SEEN] [Council] Mount Olympus Fullscreen & Sandbox Active'
+    );
+    assert.ok(
+      validResult.items[0].keyTakeaway.includes('sandboxed file read/write')
+    );
+
+    // 5. Invalid credentials must return ok: false with IMAP_AUTH_FAILED and zero fake demo messages
+    const invalidResult = await fetchSeenEmailsViaImap({
+      email: 'valid@olympus.dev',
+      appPassword: 'wrong-password',
+      imapServer: '127.0.0.1',
+      port: address.port,
+      useTls: false,
+      maxMessages: 5,
+    });
+
+    assert.equal(
+      invalidResult.ok,
+      false,
+      'Invalid IMAP credentials must fail instead of returning fake demo emails'
+    );
+    assert.equal(invalidResult.errorCode, 'IMAP_AUTH_FAILED');
+    assert.equal(invalidResult.items.length, 0);
+    assert.ok(
+      invalidResult.errorMessage?.includes('IMAP authentication failed')
+    );
+  } finally {
+    await new Promise<void>((resolve) => mockImapServer.close(() => resolve()));
+  }
+});
+
 async function runAllTests() {
   console.log(
-    `\n=== Project Tartarus · ATLAS CONNECTOR Automated Test Suite ===\n`
+    `\n=== Project Tartarus · ATLAS CONNECTOR & Workspace Automated Test Suite ===\n`
   );
   let passed = 0;
   for (const t of tests) {

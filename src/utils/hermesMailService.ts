@@ -159,25 +159,40 @@ export function buildHermesContextSummary(params: {
   emailAccount: string;
   imapServer: string;
   source: 'imap-live' | 'saved-credentials' | 'demo-fallback';
+  readCount?: number;
   syncedAt?: string;
 }): HermesMailContextSummary {
-  const items = params.items.length > 0 ? params.items : FALLBACK_SEEN_MAILS;
+  const isLiveImap =
+    params.source === 'imap-live' || params.source === 'saved-credentials';
+  const items = isLiveImap
+    ? params.items
+    : params.items.length > 0
+      ? params.items
+      : FALLBACK_SEEN_MAILS;
+  const totalRead =
+    typeof params.readCount === 'number' ? params.readCount : items.length;
   const syncedAt = params.syncedAt || new Date().toISOString();
   const modeLabel =
     params.source === 'demo-fallback'
       ? `DEMO FALLBACK (${params.imapServer})`
-      : `IMAP SEEN SYNC (${params.emailAccount} @ ${params.imapServer})`;
+      : `LIVE IMAP SEEN SYNC (${params.emailAccount} @ ${params.imapServer})`;
 
   const lines: string[] = [
     `[HERMES CADUCEUS INTEL — READ (SEEN) MAIL CONTEXT SYNC]`,
-    `Source: ${modeLabel} · Filter: FLAG=SEEN (${items.length} read threads extracted)`,
+    `Source: ${modeLabel} · Filter: FLAG=SEEN (${items.length} read threads extracted, ${totalRead} total SEEN)`,
   ];
 
-  items.forEach((mail, idx) => {
+  if (items.length === 0) {
     lines.push(
-      `${idx + 1}. From: ${mail.sender} | Subject: "${mail.subject}" (${mail.date})\n   ↳ Key Takeaway: ${mail.keyTakeaway}`
+      `   ↳ Authenticated with ${params.imapServer} as ${params.emailAccount}: 0 read (SEEN) messages found in INBOX.`
     );
-  });
+  } else {
+    items.forEach((mail, idx) => {
+      lines.push(
+        `${idx + 1}. From: ${mail.sender} | Subject: "${mail.subject}" (${mail.date})\n   ↳ Key Takeaway: ${mail.keyTakeaway}`
+      );
+    });
+  }
 
   lines.push(
     `✦ Context Shared: Attached to Council of Olympus memory so Zeus, Athena, Hephaestus, Helios, Poseidon & Hades can reference these takeaways in subsequent prompts.`
@@ -185,19 +200,22 @@ export function buildHermesContextSummary(params: {
 
   const formattedTerminalReport = lines.join('\n');
 
-  const promptContextBlock = items
-    .map(
-      (m, i) =>
-        `[Read Mail #${i + 1}] From: ${m.sender} | Subject: ${m.subject} | Key Takeaway: ${m.keyTakeaway}`
-    )
-    .join('\n');
+  const promptContextBlock =
+    items.length > 0
+      ? items
+          .map(
+            (m, i) =>
+              `[Read Mail #${i + 1}] From: ${m.sender} | Subject: ${m.subject} | Key Takeaway: ${m.keyTakeaway}`
+          )
+          .join('\n')
+      : `[Authenticated IMAP Inbox (${params.emailAccount} @ ${params.imapServer}): 0 SEEN messages in INBOX]`;
 
   const summary: HermesMailContextSummary = {
     syncedAt,
     source: params.source,
     emailAccount: params.emailAccount,
     imapServer: params.imapServer,
-    readCount: items.length,
+    readCount: totalRead,
     items,
     formattedTerminalReport,
     promptContextBlock,
@@ -220,48 +238,66 @@ export function buildHermesContextSummary(params: {
 export async function syncHermesReadMails(
   credentials?: HermesIMAPCredentials | null
 ): Promise<HermesMailContextSummary> {
-  const activeCreds = credentials || loadSavedHermesCredentials();
-  const emailAccount =
-    activeCreds?.email || 'hermes.intel@olympus.local';
-  const imapServer = activeCreds?.imapServer || 'imap.gmail.com';
-  const source: 'saved-credentials' | 'demo-fallback' = activeCreds
-    ? 'saved-credentials'
-    : 'demo-fallback';
+  const activeCreds =
+    credentials === null ? null : credentials || loadSavedHermesCredentials();
+  const hasRealCredentials = Boolean(
+    activeCreds &&
+      activeCreds.email.trim() &&
+      activeCreds.appPassword.trim()
+  );
 
-  try {
-    const res = await fetch(resolveApiUrl('/api/hermes/sync-read-mails'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: activeCreds?.email || '',
-        appPassword: activeCreds?.appPassword || '',
-        imapServer,
-        filter: 'SEEN',
-      }),
-    });
+  const emailAccount = hasRealCredentials
+    ? activeCreds!.email.trim()
+    : 'hermes.intel@olympus.local';
+  const imapServer = hasRealCredentials
+    ? activeCreds!.imapServer || inferImapServerFromEmail(emailAccount)
+    : 'imap.gmail.com';
 
-    if (res.ok) {
-      const data = await res.json();
-      const items: ReadMailItem[] =
-        Array.isArray(data.items) && data.items.length > 0
-          ? data.items
-          : FALLBACK_SEEN_MAILS;
-      return buildHermesContextSummary({
-        items,
-        emailAccount: data.emailAccount || emailAccount,
-        imapServer: data.imapServer || imapServer,
-        source: data.source || source,
-        syncedAt: data.syncedAt,
-      });
+  const res = await fetch(resolveApiUrl('/api/hermes/sync-read-mails'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: hasRealCredentials ? emailAccount : '',
+      appPassword: hasRealCredentials ? activeCreds!.appPassword : '',
+      imapServer,
+      filter: 'SEEN',
+      useDemoFallback: !hasRealCredentials,
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok || data?.ok === false) {
+    if (hasRealCredentials) {
+      throw new Error(
+        data?.errorMessage ||
+          `IMAP authentication or connection failed for ${emailAccount} on ${imapServer} (HTTP ${res.status}).`
+      );
     }
-  } catch {
-    // Fallback cleanly when offline or local backend is unavailable
+  }
+
+  if (res.ok && data) {
+    const isLive =
+      data.source === 'imap-live' || data.source === 'saved-credentials';
+    const items: ReadMailItem[] = Array.isArray(data.items)
+      ? data.items
+      : isLive
+        ? []
+        : FALLBACK_SEEN_MAILS;
+    return buildHermesContextSummary({
+      items,
+      emailAccount: data.emailAccount || emailAccount,
+      imapServer: data.imapServer || imapServer,
+      source: data.source || (hasRealCredentials ? 'imap-live' : 'demo-fallback'),
+      readCount: typeof data.readCount === 'number' ? data.readCount : items.length,
+      syncedAt: data.syncedAt,
+    });
   }
 
   return buildHermesContextSummary({
     items: FALLBACK_SEEN_MAILS,
     emailAccount,
     imapServer,
-    source,
+    source: 'demo-fallback',
   });
 }

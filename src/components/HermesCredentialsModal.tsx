@@ -7,6 +7,7 @@ interface HermesCredentialsModalProps {
   isOpen: boolean;
   initialCredentials: HermesIMAPCredentials | null;
   isSyncing?: boolean;
+  syncError?: string | null;
   onSaveAndFetch: (credentials: HermesIMAPCredentials) => void;
   onSkipLater: () => void;
 }
@@ -15,6 +16,7 @@ export const HermesCredentialsModal: React.FC<HermesCredentialsModalProps> = ({
   isOpen,
   initialCredentials,
   isSyncing = false,
+  syncError = null,
   onSaveAndFetch,
   onSkipLater,
 }) => {
@@ -25,11 +27,13 @@ export const HermesCredentialsModal: React.FC<HermesCredentialsModalProps> = ({
     initialCredentials?.appPassword || ''
   );
   const [showPassword, setShowPassword] = useState<boolean>(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setEmail(initialCredentials?.email || '');
       setAppPassword(initialCredentials?.appPassword || '');
+      setValidationError(null);
     }
   }, [isOpen, initialCredentials]);
 
@@ -37,13 +41,23 @@ export const HermesCredentialsModal: React.FC<HermesCredentialsModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedEmail = email.trim() || 'hermes.messenger@gmail.com';
+    const resolvedEmail = email.trim();
+    const resolvedPassword = appPassword.trim();
+    if (!resolvedEmail || !resolvedPassword) {
+      setValidationError(
+        'Enter both your Email and App Password to sync live SEEN mail, or click Skip.'
+      );
+      return;
+    }
+    setValidationError(null);
     onSaveAndFetch({
       email: resolvedEmail,
-      appPassword: appPassword.trim() || 'demo-app-password',
+      appPassword: resolvedPassword,
       imapServer: inferImapServerFromEmail(resolvedEmail),
     });
   };
+
+  const activeError = syncError || validationError;
 
   return (
     <div
@@ -76,6 +90,14 @@ export const HermesCredentialsModal: React.FC<HermesCredentialsModalProps> = ({
 
         {/* Minimal Form Body */}
         <form onSubmit={handleSubmit} className="p-4 space-y-3">
+          {activeError && (
+            <div
+              data-testid="hermes-sync-error"
+              className="rounded-lg border border-rose-500/50 bg-rose-950/60 px-3 py-2 text-[11px] font-mono text-rose-200 leading-relaxed"
+            >
+              {activeError}
+            </div>
+          )}
           {/* Email */}
           <div className="space-y-1">
             <label

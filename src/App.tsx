@@ -17,12 +17,16 @@ import {
   Mail,
   KeyRound,
   RefreshCw,
+  Maximize2,
+  Minimize2,
+  FolderOpen,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { PhaserArena, PhaserArenaHandle } from './components/PhaserArena';
 import { EventInjectorDock } from './components/EventInjectorDock';
 import { BoilerplateDrawer } from './components/BoilerplateDrawer';
 import { HermesCredentialsModal } from './components/HermesCredentialsModal';
+import { MountOlympusLogo } from './components/MountOlympusLogo';
 import {
   AgentState,
   ArenaAgent,
@@ -378,6 +382,75 @@ export default function App() {
     'commands' | 'code' | 'architecture' | 'atlas'
   >('commands');
 
+  // Selected Project Folder for sandboxed code read/write/save
+  const [activeProjectFolder, setActiveProjectFolder] = useState<string>(() => {
+    try {
+      return (
+        window.localStorage.getItem('tartarus_selected_project_folder_v1') ||
+        '.'
+      );
+    } catch {
+      return '.';
+    }
+  });
+
+  // Full-Screen / Full-Viewport state (Web Fullscreen API + Tauri v2 window + F11 shortcut)
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      const win = window as Window & {
+        __TAURI_INTERNALS__?: {
+          invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      };
+      if (win.__TAURI_INTERNALS__?.invoke) {
+        const nextState = !isFullscreen;
+        await win.__TAURI_INTERNALS__.invoke('plugin:window|set_fullscreen', {
+          label: 'main',
+          value: nextState,
+        });
+        setIsFullscreen(nextState);
+        window.dispatchEvent(new Event('resize'));
+        return;
+      }
+
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        setIsFullscreen(true);
+      } else if (document.exitFullscreen) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      }
+    } catch {
+      // Fallback for iframe environments where requestFullscreen is restricted: toggle full-viewport state & trigger canvas resize
+      setIsFullscreen((prev) => !prev);
+    } finally {
+      window.dispatchEvent(new Event('resize'));
+    }
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+      window.dispatchEvent(new Event('resize'));
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F11') {
+        e.preventDefault();
+        void toggleFullscreen();
+      }
+    };
+
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [toggleFullscreen]);
+
   // Hermes (7th Pantheon God — Messenger & Context Intel) IMAP credential & Read-Mail (SEEN) context state
   const [hermesCredentials, setHermesCredentials] =
     useState<HermesIMAPCredentials | null>(() => loadSavedHermesCredentials());
@@ -387,6 +460,7 @@ export default function App() {
     );
   const [hermesModalOpen, setHermesModalOpen] = useState<boolean>(false);
   const [isSyncingHermes, setIsSyncingHermes] = useState<boolean>(false);
+  const [hermesSyncError, setHermesSyncError] = useState<string | null>(null);
   const hermesCredentialsRef = useRef<HermesIMAPCredentials | null>(
     hermesCredentials
   );
@@ -585,15 +659,16 @@ export default function App() {
   const executeHermesReadMailSync = useCallback(
     async (overrideCreds?: HermesIMAPCredentials | null) => {
       setIsSyncingHermes(true);
+      setHermesSyncError(null);
+      const hermesTemplate = PANTHEON_ROSTER.find(
+        (p) => p.id === 'agent-hermes'
+      )!;
+
       try {
         const summary = await syncHermesReadMails(
           overrideCreds !== undefined ? overrideCreds : hermesCredentialsRef.current
         );
         setHermesMailContext(summary);
-
-        const hermesTemplate = PANTHEON_ROSTER.find(
-          (p) => p.id === 'agent-hermes'
-        )!;
 
         routeServerEventToPhaser({
           type: 'task_output',
@@ -607,6 +682,23 @@ export default function App() {
         });
 
         return summary;
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : 'Hermes IMAP Read-Mail (SEEN) sync failed.';
+        setHermesSyncError(errMsg);
+        routeServerEventToPhaser({
+          type: 'task_output',
+          agentId: hermesTemplate.id,
+          agentName: hermesTemplate.name,
+          role: hermesTemplate.role,
+          color: hermesTemplate.color,
+          output: `Hermes · Caduceus Mail Uplink [IMAP ERROR]:\n${errMsg}`,
+          timestamp: new Date().toISOString(),
+          source: 'injector',
+        });
+        return null;
       } finally {
         setIsSyncingHermes(false);
       }
@@ -620,14 +712,17 @@ export default function App() {
       const saved = saveHermesCredentials(creds);
       setHermesCredentials(saved);
       hermesCredentialsRef.current = saved;
-      setHermesModalOpen(false);
-      await executeHermesReadMailSync(saved);
+      const summary = await executeHermesReadMailSync(saved);
+      if (summary) {
+        setHermesModalOpen(false);
+      }
     },
     [executeHermesReadMailSync]
   );
 
   const handleSkipHermesModal = useCallback(async () => {
     playToolTransitionSound('close');
+    setHermesSyncError(null);
     setHermesModalOpen(false);
     // If Hermes is active on the arena and no context has been extracted yet, run a clean demo fallback sync
     if (!hermesMailContext) {
@@ -816,7 +911,25 @@ export default function App() {
         ? `${cleanPrompt}\n\n[Hermes Read-Mail Context (SEEN)]:\n${activeMailContext}`
         : cleanPrompt;
 
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      // Parse optional inline sandboxed file write directives:
+      // e.g. "save file notes/plan.md: # Plan..." or "write file src/demo.txt: hello"
+      const inlineWriteMatch = cleanPrompt.match(
+        /^(?:save|write|create)\s+file\s+([^\s:]+)\s*:\s*([\s\S]+)$/i
+      );
+      const parsedFileEdits = inlineWriteMatch
+        ? [
+            {
+              relativePath: inlineWriteMatch[1].trim(),
+              content: inlineWriteMatch[2],
+            },
+          ]
+        : [];
+
+      if (
+        parsedFileEdits.length === 0 &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
         wsRef.current.send(
           JSON.stringify({
             type: 'zeus_task',
@@ -837,6 +950,8 @@ export default function App() {
           body: JSON.stringify({
             prompt: cleanPrompt,
             mailContext: activeMailContext,
+            workspaceRoot: activeProjectFolder || '.',
+            fileEdits: parsedFileEdits,
           }),
         });
         if (res.ok) {
@@ -921,6 +1036,7 @@ export default function App() {
     },
     [
       agents,
+      activeProjectFolder,
       hermesMailContext,
       routeServerEventToPhaser,
       executeHermesReadMailSync,
@@ -1034,21 +1150,25 @@ export default function App() {
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0B0F17] text-slate-100 flex flex-col">
       {/* Top Navigation Bar */}
-      <header className="relative z-30 flex items-center justify-between gap-8 px-6 py-3.5 bg-[#0B0F17]/95 border-b border-[#1E293B]">
-        {/* Brand Wordmark */}
+      <header className="relative z-30 flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3 bg-[#0B0F17]/95 border-b border-[#1E293B]">
+        {/* Brand Emblem & Wordmark */}
         <a
           href="#arena"
           onClick={(e) => {
             e.preventDefault();
             setDrawerOpen(false);
           }}
-          className="text-lg font-bold tracking-tight text-slate-100 font-display whitespace-nowrap shrink-0"
+          className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-slate-100 font-display whitespace-nowrap shrink-0 group"
         >
-          Project Tartarus
+          <MountOlympusLogo
+            size={32}
+            className="transition-transform duration-200 group-hover:scale-105"
+          />
+          <span>Project Tartarus</span>
         </a>
 
         {/* Navigation Links */}
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
+        <nav className="hidden xl:flex items-center gap-5 text-sm font-medium text-slate-400">
           <button
             onClick={() => setDrawerOpen(false)}
             className={`hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -1102,8 +1222,24 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Primary Action Button */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Primary Action Buttons (Project Folder, ATLAS Connector, Boilerplate, Full-Screen Toggle) */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="header-project-folder-btn"
+            onClick={() => openDrawerWithSection('atlas')}
+            title={`Sandboxed Project Folder: ${activeProjectFolder || '.'} (click to select folder or read/write files)`}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium text-cyan-300 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span className="max-w-[8.5rem] truncate">
+              {activeProjectFolder && activeProjectFolder !== '.'
+                ? activeProjectFolder.split(/[\\/]/).filter(Boolean).pop() ||
+                  activeProjectFolder
+                : 'Project Folder'}
+            </span>
+          </button>
+
           <button
             data-testid="header-atlas-connector-btn"
             onClick={() => {
@@ -1113,10 +1249,11 @@ export default function App() {
                 openDrawerWithSection('atlas');
               }
             }}
-            className="px-3.5 py-2 text-xs font-semibold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-3 py-1.5 text-xs font-semibold text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             ATLAS Connector
           </button>
+
           <button
             onClick={() => {
               if (drawerOpen) {
@@ -1125,9 +1262,35 @@ export default function App() {
                 openDrawerWithSection('code');
               }
             }}
-            className="px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-3.5 py-1.5 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {drawerOpen ? 'Return to Arena' : 'Open Boilerplate & Commands'}
+            {drawerOpen ? 'Return to Arena' : 'Boilerplate & Commands'}
+          </button>
+
+          <button
+            type="button"
+            data-testid="header-fullscreen-btn"
+            onClick={toggleFullscreen}
+            title={
+              isFullscreen
+                ? 'Exit Full Screen (F11)'
+                : 'Enter True Full Screen (F11)'
+            }
+            aria-label={
+              isFullscreen
+                ? 'Exit Full Screen (F11)'
+                : 'Enter True Full Screen (F11)'
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-slate-100 bg-slate-800/85 hover:bg-slate-700/85 border border-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5 text-amber-400" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+            )}
+            <span className="hidden sm:inline">
+              {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            </span>
           </button>
         </div>
       </header>
@@ -1155,7 +1318,10 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => setHermesModalOpen(true)}
+              onClick={() => {
+                setHermesSyncError(null);
+                setHermesModalOpen(true);
+              }}
               className="ml-1 inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 text-[10px] font-mono text-amber-300 transition-colors cursor-pointer"
             >
               <KeyRound className="w-3 h-3" />
@@ -1178,15 +1344,20 @@ export default function App() {
         )}
 
         {/* Bottom-Right Control Dock: Initialize Zeus, Summon Hermes, Prompt Zeus, Submit, Clear Arena */}
-        <div className="absolute bottom-4 right-4 z-20">
+        <div className="absolute bottom-4 right-4 z-20 max-w-[calc(100vw-2rem)]">
           <EventInjectorDock
             onInitializeZeus={handleInitializeZeus}
             onSubmitZeusTask={handleSubmitZeusTask}
             onClearArena={handleClearArena}
             onSpawnHermes={handleSpawnHermes}
-            onOpenHermesCredentials={() => setHermesModalOpen(true)}
+            onOpenHermesCredentials={() => {
+              setHermesSyncError(null);
+              setHermesModalOpen(true);
+            }}
             hasHermesCredentials={Boolean(hermesCredentials)}
             hermesContextCount={hermesMailContext?.readCount || 0}
+            activeProjectFolder={activeProjectFolder}
+            onOpenProjectFolder={() => openDrawerWithSection('atlas')}
           />
         </div>
 
@@ -1195,6 +1366,7 @@ export default function App() {
           isOpen={hermesModalOpen}
           initialCredentials={hermesCredentials}
           isSyncing={isSyncingHermes}
+          syncError={hermesSyncError}
           onSaveAndFetch={handleSaveAndFetchHermesCredentials}
           onSkipLater={handleSkipHermesModal}
         />
@@ -1499,6 +1671,8 @@ export default function App() {
           setDrawerSection(sec);
         }}
         onZeusArenaDispatch={handleChainOfBalanceArenaDispatch}
+        activeProjectFolder={activeProjectFolder}
+        onProjectFolderChange={(folder) => setActiveProjectFolder(folder)}
       />
     </div>
   );
